@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using System.Runtime.InteropServices;
 using Brutal.Numerics;
 using KSA;
@@ -48,7 +49,7 @@ public static class TelemetrySampler
             holdingFrame: snapshot.HasVehicle,
             vehicleUnavailable: unavailable,
             trackedGone: unavailable && TrackedVehicleIsGone(),
-            isControllable: !unavailable && vehicle!.IsControllable,
+            isControllable: !unavailable && vehicle!.HasControlModule,
             wreckHold: _wreckHold);
 
         _wreckHold = decision.WreckHold;
@@ -73,7 +74,9 @@ public static class TelemetrySampler
 
         bool failureImminent = ToleranceFraction(vehicle) >= config.FreezeAtToleranceFraction;
 
-        if (!_signal.ShouldSample(vehicle.Id, vehicle.IsControllable, failureImminent, dt))
+        // HasControlModule, not IsControllable: the latter also goes false when the
+        // game's own comms link drops, which is not a loss of the vehicle.
+        if (!_signal.ShouldSample(vehicle.Id, vehicle.HasControlModule, failureImminent, dt))
         {
             snapshot.Signal = _signal.Status;
             snapshot.IsFrozen = true;
@@ -86,7 +89,7 @@ public static class TelemetrySampler
         snapshot.VehicleName = vehicle.Id;
         snapshot.OnRails = vehicle.Situation.IsOnRails();
         snapshot.HasSurfaceContact = vehicle.Situation.HasAnyContact();
-        snapshot.IsControllable = vehicle.IsControllable;
+        snapshot.IsControllable = vehicle.HasControlModule;
         snapshot.Signal = _signal.Status;
         snapshot.IsFrozen = false;
 
@@ -430,6 +433,12 @@ public static class TelemetrySampler
             return;
         }
 
+        if (!ModuleStateful<Rocket, RocketState, EmptyStruct, EmptyStruct>
+                .TryGetFrom(parts.States, out var rocketStates))
+        {
+            return;
+        }
+
         int activeSequence = EffectiveSequence(parts, controllerStates);
         snapshot.PartCount = parts.Count;
 
@@ -452,25 +461,31 @@ public static class TelemetrySampler
             }
 
             float largestExit = 0f;
-            for (int c = 0; c < controller.Cores.Length; c++)
+            for (int r = 0; r < controller.Rockets.Length; r++)
             {
-                largestExit = MathF.Max(largestExit, GetMaxExitRadius(controller.Cores[c]));
+                if (TryGetThrustChamber(controller.Rockets[r], out RocketCore? chamber))
+                {
+                    largestExit = MathF.Max(largestExit, GetMaxExitRadius(chamber));
+                }
             }
             float mainEngineThreshold = largestExit * MainNozzleRadiusFraction;
             float controllerThrottle = 0f;
 
-            var coreEnumerator = parts.RocketCores
-                .GetModulesAndStates(controller.Cores.AsSpan())
-                .GetEnumerator();
-
-            while (coreEnumerator.MoveNext())
+            for (int r = 0; r < controller.Rockets.Length; r++)
             {
-                var core = coreEnumerator.Current;
-                ref readonly RocketCoreState coreState = ref core.State;
+                Rocket rocket = controller.Rockets[r];
+                ref readonly RocketState rocketState = ref rocketStates.GetState(rocket);
 
-                controllerThrottle = MathF.Max(controllerThrottle, coreState.Throttle);
+                controllerThrottle = MathF.Max(controllerThrottle, rocketState.Throttle);
 
-                float exitRadius = GetMaxExitRadius(core.Module);
+                if (!TryGetThrustChamber(rocket, out RocketCore? core))
+                {
+                    continue;
+                }
+
+                ref readonly RocketCoreState coreState = ref parts.RocketCores.GetState(core);
+
+                float exitRadius = GetMaxExitRadius(core);
                 if (largestExit > 0f && exitRadius < mainEngineThreshold)
                 {
                     continue;
@@ -479,14 +494,14 @@ public static class TelemetrySampler
                 EngineSample sample = default;
                 sample.ExitRadius = exitRadius;
                 sample.Sequence = controller.Sequence;
-                sample.Throttle = coreState.Throttle;
+                sample.Throttle = rocketState.Throttle;
                 sample.ChamberPressure = coreState.Conditions.Core.Pressure;
                 sample.ChamberTemperature = coreState.Conditions.Core.Temperature;
                 sample.MassFlowRate = coreState.MassFlowRate;
-                sample.ThrustTimeRemaining = coreState.GetActualThrustTime();
-                sample.Status = ClassifyEngine(controllerActive, in coreState);
+                sample.ThrustTimeRemaining = rocketState.GetActualThrustTime();
+                sample.Status = ClassifyEngine(controllerActive, in rocketState);
 
-                GetNozzleCentroid(core.Module, out float x, out float y);
+                GetNozzleCentroid(core, out float x, out float y);
                 sample.DiagramX = x;
                 sample.DiagramY = y;
 
@@ -512,7 +527,7 @@ public static class TelemetrySampler
         NormaliseDiagram(snapshot);
     }
 
-    private static EngineStatus ClassifyEngine(bool controllerActive, ref readonly RocketCoreState state)
+    private static EngineStatus ClassifyEngine(bool controllerActive, ref readonly RocketState state)
     {
         if (!controllerActive)
         {
@@ -557,9 +572,21 @@ public static class TelemetrySampler
     }
 
     private const float MainNozzleRadiusFraction = 0.4f;
+
+    /// <summary>
+    /// A rocket lists its thrust chamber first. Gas-generator rockets add the generator as a second
+    /// core, whose turbine exhaust is not an engine of its own and must not get a dot on the diagram.
+    /// </summary>
+    private static bool TryGetThrustChamber(Rocket rocket, [NotNullWhen(true)] out RocketCore? chamber)
+    {
+        ReadOnlySpan<RocketCore> cores = rocket.Cores;
+        chamber = cores.Length > 0 ? cores[0] : null;
+        return chamber is not null;
+    }
+
     private static float GetMaxExitRadius(RocketCore core)
     {
-        RocketNozzle[]? nozzles = core.Rocket?.Nozzles;
+        RocketNozzle[]? nozzles = core.Nozzles;
         if (nozzles is null)
         {
             return 0f;
@@ -578,7 +605,7 @@ public static class TelemetrySampler
         x = 0f;
         y = 0f;
 
-        RocketNozzle[]? nozzles = core.Rocket?.Nozzles;
+        RocketNozzle[]? nozzles = core.Nozzles;
         if (nozzles is null || nozzles.Length == 0)
         {
             return;
