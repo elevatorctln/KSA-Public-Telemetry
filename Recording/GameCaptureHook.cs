@@ -214,7 +214,7 @@ public static class GameCaptureHook
                 _harmony.Patch(createColorImage, transpiler: new HarmonyMethod(cciTranspiler));
             }
 
-            // 2. Patch Program.RenderGame before ImGui renderpass
+            // 2. Patch Program.RenderGame before ImGui rendering begins
             MethodInfo? targetMethod = typeof(Program).GetMethod(
                 "RenderGame", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
             if (targetMethod is null)
@@ -298,11 +298,11 @@ public static class GameCaptureHook
         matcher.ThrowIfInvalid("could not find ImGuiBackendVulkanImpl.RenderDrawData call in Program.RenderGame");
 
         matcher.MatchStartBackwards(
-            CodeMatch.Calls(() => default(CommandBuffer).BeginRenderPass(default, default)));
-        matcher.ThrowIfInvalid("could not find CommandBuffer.BeginRenderPass call in Program.RenderGame");
+            CodeMatch.Calls(() => default(CommandBuffer).BeginRendering(default)));
+        matcher.ThrowIfInvalid("could not find CommandBuffer.BeginRendering call in Program.RenderGame");
 
         matcher.RemoveInstruction();
-        matcher.InsertAndAdvance(CodeInstruction.Call(() => ImGuiPreRenderHook(default, default, default)));
+        matcher.InsertAndAdvance(CodeInstruction.Call(() => ImGuiPreRenderHook(default, default)));
 
         return matcher.Instructions();
     }
@@ -329,7 +329,7 @@ public static class GameCaptureHook
     }
 
     private static unsafe void ImGuiPreRenderHook(
-        CommandBuffer commandBuffer, in VkRenderPassBeginInfo beginInfo, VkSubpassContents contents)
+        CommandBuffer commandBuffer, in VkRenderingInfo renderingInfo)
     {
         try
         {
@@ -361,8 +361,8 @@ public static class GameCaptureHook
             Console.WriteLine(LogPrefix + $"capture error: {ex.Message}");
         }
 
-        // Always proceed with the original ImGui renderpass
-        commandBuffer.BeginRenderPass(in beginInfo, contents);
+        // Always begin the game's own ImGui rendering
+        commandBuffer.BeginRendering(in renderingInfo);
     }
 
     /// <summary>
