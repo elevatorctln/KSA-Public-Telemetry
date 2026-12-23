@@ -42,7 +42,8 @@ public static class Gfx
         float bottomAlpha = ((OverlayStyle.ShelfBottom >> 24) & 0xFFu) / 255f;
         uint Tone(float t)
         {
-            float eased = 1f - (1f - t) * (1f - t);
+            // Starts gently so the top of the fade never shows as an edge.
+            float eased = MathF.Pow(t, MathF.Max(Tuning.FadeCurve, 0.01f));
             float a = topAlpha + (bottomAlpha - topAlpha) * eased;
             return OverlayStyle.WithOpacity((OverlayStyle.ShelfBottom & 0x00FFFFFFu) | 0xFF000000u, opacity * a);
         }
@@ -147,98 +148,62 @@ public static class Gfx
         }
     }
 
-    public static void FadedTrack(
-        ImDrawListPtr drawList,
-        float left,
-        float right,
-        float splitX,
-        float y,
-        float thickness,
-        uint beforeColor,
-        uint afterColor,
-        float fadeWidth,
-        float opacity)
+    private const int DiscSegments = 64;
+
+    /// A filled circle that eases from the colour's own alpha in the middle to a fraction
+    /// of it at the rim, with a one pixel feather outside.
+    public static void SoftDisc(
+        ImDrawListPtr drawList, float2 center, float radius, uint color, float edgeFraction, float opacity)
     {
-        float span = right - left;
-        if (span <= 0f || thickness <= 0f)
+        if (radius <= 0f || opacity <= 0f)
         {
             return;
         }
 
-        fadeWidth = Math.Clamp(fadeWidth, 0f, span * 0.5f);
+        uint middle = OverlayStyle.WithOpacity(color, opacity);
+        uint edge = OverlayStyle.WithOpacity(color, opacity * edgeFraction);
+        uint clear = color & 0x00FFFFFFu;
+        float2 uv = ImGui.GetFontTexUvWhitePixel();
 
-        Span<float> stops = [left, left + fadeWidth, Math.Clamp(splitX, left, right), right - fadeWidth, right];
-        stops.Sort();
+        drawList.PrimReserve(DiscSegments * 9, DiscSegments * 2 + 1);
+        uint first = drawList._VtxCurrentIdx;
 
-        float halfThickness = thickness * 0.5f;
-
-        float AlphaAt(float x) => fadeWidth > 0f
-            ? Math.Clamp(MathF.Min(x - left, right - x) / fadeWidth, 0f, 1f)
-            : 1f;
-
-        for (int i = 0; i + 1 < stops.Length; i++)
+        // One rim and one feather vertex per segment, after the shared middle one.
+        for (int i = 0; i < DiscSegments; i++)
         {
-            float x0 = stops[i];
-            float x1 = stops[i + 1];
+            uint rim = first + 1 + (uint)i * 2;
+            uint next = first + 1 + (uint)((i + 1) % DiscSegments) * 2;
 
-            if (x1 - x0 <= 0f)
-            {
-                continue;
-            }
+            Triangle(first, rim, next);
+            Triangle(rim, rim + 1, next + 1);
+            Triangle(rim, next + 1, next);
+        }
 
-            uint color = (x0 + x1) * 0.5f <= splitX ? beforeColor : afterColor;
-            uint c0 = OverlayStyle.WithOpacity(color, opacity * AlphaAt(x0));
-            uint c1 = OverlayStyle.WithOpacity(color, opacity * AlphaAt(x1));
+        drawList.PrimWriteVtx(in center, in uv, middle);
 
-            float2 min = new(x0, y - halfThickness);
-            float2 max = new(x1, y + halfThickness);
+        for (int i = 0; i < DiscSegments; i++)
+        {
+            float angle = MathF.Tau * i / DiscSegments;
+            float2 direction = new(MathF.Cos(angle), MathF.Sin(angle));
+            float2 rim = center + direction * (radius - 0.5f);
+            float2 feather = center + direction * (radius + 0.5f);
 
-            drawList.AddRectFilledMultiColor(in min, in max, c0, c1, c1, c0);
+            drawList.PrimWriteVtx(in rim, in uv, edge);
+            drawList.PrimWriteVtx(in feather, in uv, clear);
+        }
+
+        void Triangle(uint a, uint b, uint c)
+        {
+            drawList.PrimWriteIdx((ushort)a);
+            drawList.PrimWriteIdx((ushort)b);
+            drawList.PrimWriteIdx((ushort)c);
         }
     }
 
-    public const float SweepStartAngle = -MathF.PI * 0.75f;
-
-    public static void GaugePlate(
-        ImDrawListPtr drawList, float2 center, float radius, float opacity,
-        bool rim = false, float scale = 1f, float rimPhase = 1f)
-    {
-        drawList.AddCircleFilled(in center, radius,
-            OverlayStyle.WithOpacity(OverlayStyle.GaugePlate, opacity), 48);
-
-        if (!rim || rimPhase <= 0f)
-        {
-            return;
-        }
-
-        float thickness = MathF.Max(1f, scale);
-        uint color = OverlayStyle.WithOpacity(OverlayStyle.GaugeRim, opacity);
-
-        if (rimPhase >= 1f)
-        {
-            drawList.AddCircle(in center, radius, color, 48, thickness);
-            return;
-        }
-
-        Arc(drawList, center, radius,
-            SweepStartAngle, SweepStartAngle + MathF.Tau * rimPhase,
-            OverlayStyle.GaugeRim, thickness, opacity);
-    }
-
-    public static void ReadoutBrackets(
-        ImDrawListPtr drawList, float2 center, float radius, float opacity, float scale)
-    {
-        const float arcHalfSweep = MathF.PI * 0.28f;
-        float thickness = MathF.Max(1f, 1.5f * scale);
-
-        Arc(drawList, center, radius,
-            MathF.PI * 1.5f - arcHalfSweep, MathF.PI * 1.5f + arcHalfSweep,
-            OverlayStyle.Hairline, thickness, opacity);
-
-        Arc(drawList, center, radius,
-            MathF.PI * 0.5f - arcHalfSweep, MathF.PI * 0.5f + arcHalfSweep,
-            OverlayStyle.Hairline, thickness, opacity);
-    }
+    // Sizes and offsets are fractions of the ring radius, so the text follows the gauge.
+    private const float ValueCapFraction = 0.42f;
+    private const float LabelCapFraction = 0.165f;
+    private const float LabelOffsetFraction = 0.46f;
 
     public static void ReadoutText(
         ImDrawListPtr drawList,
@@ -249,63 +214,60 @@ public static class Gfx
         ReadOnlySpan<char> unit,
         uint valueColor,
         float opacity,
-        float scale,
         float textScale = 1f)
     {
-        float labelSize = OverlayFonts.LabelSize * scale;
-        float valueSize = OverlayFonts.NumericSize * scale;
+        float labelSize = OverlayFonts.SizeForCap(radius * LabelCapFraction);
+        float valueSize = OverlayFonts.SizeForCap(radius * ValueCapFraction);
 
-        float2 valueExtent = MeasureWithFont(OverlayFonts.Numeric, valueSize, value);
+        float valueWidth = MeasureTabular(OverlayFonts.Numeric, valueSize, value).X;
         float maxValueWidth = radius * Tuning.ValueWidthFraction;
 
-        if (valueExtent.X > maxValueWidth && valueExtent.X > 0f)
+        if (valueWidth > maxValueWidth && valueWidth > 0f)
         {
-            valueSize *= MathF.Max(maxValueWidth / valueExtent.X, Tuning.MinValueShrink);
+            valueSize *= MathF.Max(maxValueWidth / valueWidth, Tuning.MinValueShrink);
         }
 
-        float2 labelProbe = MeasureWithFont(OverlayFonts.Label, labelSize, label);
+        float labelWidth = MeasureWithFont(OverlayFonts.Label, labelSize, label).X;
         float maxLabelWidth = radius * Tuning.LabelWidthFraction;
 
-        if (labelProbe.X > maxLabelWidth && labelProbe.X > 0f)
+        if (labelWidth > maxLabelWidth && labelWidth > 0f)
         {
-            labelSize *= MathF.Max(maxLabelWidth / labelProbe.X, Tuning.MinLabelShrink);
+            labelSize *= MathF.Max(maxLabelWidth / labelWidth, Tuning.MinLabelShrink);
         }
 
         labelSize *= textScale;
         valueSize *= textScale;
 
-        valueExtent = MeasureWithFont(OverlayFonts.Numeric, valueSize, value);
-        float2 labelExtent = MeasureWithFont(OverlayFonts.Label, labelSize, label);
-
-        float unitSize = labelSize * 0.85f;
-        float2 unitExtent = unit.IsEmpty
-            ? default
-            : MeasureWithFont(OverlayFonts.Label, unitSize, unit);
-
-        float groupHeight = labelExtent.Y + valueExtent.Y + unitExtent.Y;
-        float top = center.Y - groupHeight * 0.5f;
+        float offset = radius * LabelOffsetFraction * textScale;
 
         TextCenteredFont(
             drawList, OverlayFonts.Label, labelSize,
-            center.X, top, OverlayStyle.TextMuted, label, opacity);
+            center.X, OverlayFonts.TopForCapCentre(center.Y - offset, labelSize),
+            OverlayStyle.TextMuted, label, opacity);
 
-        TextCenteredFont(
+        valueWidth = MeasureTabular(OverlayFonts.Numeric, valueSize, value).X;
+        TextTabular(
             drawList, OverlayFonts.Numeric, valueSize,
-            center.X, top + labelExtent.Y, valueColor, value, opacity);
+            new float2(center.X - valueWidth * 0.5f, OverlayFonts.TopForCapCentre(center.Y, valueSize)),
+            valueColor, value, opacity);
 
         if (!unit.IsEmpty)
         {
             TextCenteredFont(
-                drawList, OverlayFonts.Label, unitSize,
-                center.X, top + labelExtent.Y + valueExtent.Y,
-                OverlayStyle.TextDim, unit, opacity);
+                drawList, OverlayFonts.Label, labelSize,
+                center.X, OverlayFonts.TopForCapCentre(center.Y + offset, labelSize),
+                OverlayStyle.TextMuted, unit, opacity);
         }
     }
 
     private static void Text(ImDrawListPtr drawList, float2 pos, uint color, ReadOnlySpan<char> text, float opacity)
     {
-        float2 shadowPos = pos + new float2(1f, 1f);
-        drawList.AddText(in shadowPos, OverlayStyle.WithOpacity(OverlayStyle.TextShadow, opacity), text);
+        if (OverlayStyle.TextShadow >> 24 != 0u)
+        {
+            float2 shadowPos = pos + new float2(1f, 1f);
+            drawList.AddText(in shadowPos, OverlayStyle.WithOpacity(OverlayStyle.TextShadow, opacity), text);
+        }
+
         drawList.AddText(in pos, OverlayStyle.WithOpacity(color, opacity), text);
     }
 
@@ -350,6 +312,45 @@ public static class Gfx
         PushFont(font, sizePixels);
         Text(drawList, pos, color, text, opacity);
         PopFont();
+    }
+
+    /// Text centred on a point and turned clockwise by an angle in radians. The lettering is
+    /// centred on its capitals, and moves smoothly instead of in whole pixels.
+    public static void TextRotated(
+        ImDrawListPtr drawList,
+        ImFontPtr? font,
+        float sizePixels,
+        float2 center,
+        float angle,
+        uint color,
+        ReadOnlySpan<char> text,
+        float opacity)
+    {
+        PushFont(font, sizePixels);
+
+        // Laid out level on whole pixels first, then its vertices are turned into place.
+        float width = ImGui.CalcTextSize(text).X;
+        float capCentre = -OverlayFonts.TopForCapCentre(0f, sizePixels);
+        float2 pos = new(MathF.Round(center.X - width * 0.5f), MathF.Round(center.Y - capCentre));
+
+        int start = drawList.VtxBuffer.Count;
+        Text(drawList, pos, color, text, opacity);
+        int end = drawList.VtxBuffer.Count;
+
+        PopFont();
+
+        float2 pivot = new(pos.X + width * 0.5f, pos.Y + capCentre);
+        float sin = MathF.Sin(angle);
+        float cos = MathF.Cos(angle);
+        Span<ImDrawVert> vertices = drawList.VtxBuffer.Span;
+
+        for (int i = start; i < end; i++)
+        {
+            ref ImDrawVert vertex = ref vertices[i];
+            float x = vertex.pos.X - pivot.X;
+            float y = vertex.pos.Y - pivot.Y;
+            vertex.pos = new float2(center.X + x * cos - y * sin, center.Y + x * sin + y * cos);
+        }
     }
 
     private static float DigitCellWidth()

@@ -29,10 +29,10 @@ public sealed class WindowHost
             entries.Add((
                 ReadoutWindowId(kind),
                 new string(ReadoutPanel.LabelFor(kind)),
-                new float2(170f, 170f)));
+                new float2(185f, 205f)));
         }
 
-        entries.Add(("engine_cluster", "Engine Cluster", new float2(200f, 200f)));
+        entries.Add(("engine_cluster", "Engine Cluster", new float2(185f, 205f)));
         entries.Add(("mission_clock", "Mission Clock", new float2(280f, 130f)));
         entries.Add(("timeline", "Timeline", new float2(600f, 110f)));
 

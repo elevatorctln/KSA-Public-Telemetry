@@ -35,28 +35,42 @@ public static class Tuning
 
     // backdrop and shelves
     public static float SideMargin = 0f;
-    public static float BoxHeight = 177f;
-    public static float FadeHeightFactor = 0.918f;
+    public static float BoxHeight = 217f;
+    public static float FadeHeightFactor = 1.14f;
+    public static float FadeCurve = 1.1f;
     public static float DiagonalSlope = 0.908f;
     public static float BoxCornerRadius = 50f;
     public static float MinBoxFlatWidth = 24f;
-    public static float ShelfFloorFraction = 0.269f;
-    public static float BoxPadding = 14f;
+    public static float ShelfFloorFraction = 0f;
+    public static float BoxPadding = -58f;
 
     // panel layout
     public static float MenuBarClearance = 4f;
     public static float PanelEdgeMarginX = 40f;
-    public static float PanelEdgeMarginY = 18f;
+    public static float PanelEdgeMarginY = 14f;
+    public static float GaugeEdgeMarginX = 90.5f;
+    public static float CentreClearance = 170f;
     public static float PanelGap = 8f;
     public static float SignalNoticeGap = 10f;
     public static float SignalNoticeFadeSeconds = 0.25f;
 
+    // timeline; the bend runs on altitude
+    public static float TimelineBend = 1f;
+    public static float TimelineBendStartKm = 25f;
+    public static float TimelineBendEndKm = 100f;
+    public static float TimelineRadius = 1440f;
+    public static float TimelineOverlap = 48f;
+
     // engine diagram
     public static float EnvelopeMargin = 3.4f;
     public static float MinDotRadius = 3.7f;
-    public static float NeighbourFillFraction = 0.893f;
-    public static float SingleEngineRadius = 0.37f;
-    public static float ClusterFillFraction = 0.893f;
+    public static float NeighbourFillFraction = 0.79f;
+    public static float SingleEngineRadius = 0.23f;
+    public static float GlowStrength = 0.78f;
+    public static float GlowInSeconds = 1.6f;
+    public static float GlowOutSeconds = 0.5f;
+    public static float MaxDotRadius = 0.37f;
+    public static float ClusterFillFraction = 0.82f;
     public static float ClusterGapFactor = 2.5f;
     public static float StateFadeSeconds = 0.18f;
     public static float StateJitterSeconds = 0.1f;

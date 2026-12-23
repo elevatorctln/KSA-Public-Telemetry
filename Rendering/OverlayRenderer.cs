@@ -43,8 +43,11 @@ public sealed class OverlayRenderer
 
         _host.Add(_notifications, PanelAnchor.TopLeft);
 
-        _host.Add(_missionClock, PanelAnchor.BottomCenter);
-        _host.Add(_timeline, PanelAnchor.BottomCenter);
+        // Lifts the clock so its digits share a centre line with the gauges, and the
+        // timeline by the same amount so the two stay together.
+        float2 lift = new(0f, MissionClockPanel.CentreFromBottom - GaugeDial.Size * 0.5f);
+        _host.Add(_missionClock, PanelAnchor.BottomCenter).Offset = lift;
+        _host.Add(_timeline, PanelAnchor.BottomCenter).Offset = lift + new float2(0f, 6.7f);
 
         PanelSlot pod = _host.Add(_enginePod, PanelAnchor.BottomRight);
         pod.StackVertically = false;
@@ -223,17 +226,18 @@ public sealed class OverlayRenderer
 
     private float FlatWidthFor(in PanelContext context, PanelAnchor anchor)
     {
-        float groupWidth = _host.MeasureGroupWidth(in context, anchor);
+        PanelContext fitted = _host.FitGroup(in context, anchor);
+        float groupWidth = _host.MeasureGroupWidth(in fitted, anchor);
 
         if (groupWidth <= 0f)
         {
             return 0f;
         }
 
-        float scale = context.Scale;
+        float scale = fitted.Scale;
 
         return MathF.Max(
-            Tuning.PanelEdgeMarginX * scale + groupWidth + Tuning.BoxPadding * scale,
+            Tuning.GaugeEdgeMarginX * scale + groupWidth + Tuning.BoxPadding * scale,
             Tuning.MinBoxFlatWidth * scale);
     }
 

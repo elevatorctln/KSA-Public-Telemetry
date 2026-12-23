@@ -60,9 +60,11 @@ public sealed class TelemetryWindow : ImGuiWindow, IStaticWindow
         }
 
         // skip animations for the spawnable windows
+        float middle = ImGui.GetContentRegionAvail().X * 0.5f;
         PanelContext context = new(
             ImGui.GetWindowDrawList(), snapshot, config, dt, IntroPhases.Complete,
-            ImGui.GetWindowPos(), ImGui.GetWindowSize());
+            ImGui.GetWindowPos(), ImGui.GetWindowSize(),
+            centreRoom: new float2(middle, middle));
 
         float2 size = _panel.Measure(in context) * config.Scale;
         if (size.X <= 0f || size.Y <= 0f)

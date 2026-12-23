@@ -20,6 +20,9 @@
 		<!-- Overlay fonts are loaded at runtime from beside the DLL. OFL.txt ships
 		     with them: the SIL Open Font License requires the licence to travel with
 		     the font, and the mod rules require bundled work to carry its licence. -->
+		<None Include="rajdhani\**\*.ttf;rajdhani\OFL.txt" Link="rajdhani\%(Filename)%(Extension)">
+			<CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+		</None>
 		<None Include="montserrat\**\*.ttf;montserrat\OFL.txt" Link="montserrat\%(Filename)%(Extension)">
 			<CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
 		</None>

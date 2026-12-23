@@ -29,8 +29,15 @@ public static class ConfigStore
 
     public static string FilePath => Path.Combine(DirectoryPath, FileName);
 
+    // 2: the timeline went from a 240 to an 800 second window
+    private const int CurrentVersion = 2;
+    private const float OldTimelineWindow = 240f;
+
     private sealed class ConfigFile
     {
+        [JsonPropertyName("version")]
+        public int Version { get; set; }
+
         [JsonPropertyName("settings")]
         public OverlayConfig? Settings { get; set; }
 
@@ -67,6 +74,7 @@ public static class ConfigStore
             {
                 config = loaded;
                 Sanitise(config);
+                Upgrade(config, LoadVersion(root?["version"]));
             }
 
             OverlayPalette.ApplyOverrides(LoadSection<Dictionary<string, string>>(root?["colors"], "colors"));
@@ -102,6 +110,18 @@ public static class ConfigStore
         {
             Console.WriteLine(LogPrefix + $"ignoring the '{name}' section of the config: {ex.Message}");
             return null;
+        }
+    }
+
+    private static int LoadVersion(JsonNode? node)
+        => node is JsonValue value && value.TryGetValue(out int version) ? version : 1;
+
+    // Settings are always saved in full, so an old file pins old defaults the user never chose.
+    private static void Upgrade(OverlayConfig config, int version)
+    {
+        if (version < 2 && config.TimelineWindowSeconds == OldTimelineWindow)
+        {
+            config.TimelineWindowSeconds = new OverlayConfig().TimelineWindowSeconds;
         }
     }
 
@@ -175,6 +195,7 @@ public static class ConfigStore
 
             ConfigFile file = new()
             {
+                Version = CurrentVersion,
                 Settings = _tracked,
                 Colors = OverlayPalette.CaptureOverrides(),
                 Tuning = Rendering.Tuning.CaptureOverrides(),
