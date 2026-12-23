@@ -1163,6 +1163,8 @@ public sealed class FlightRecorder : IDisposable
     {
         ImDrawListPtr drawList = ImGui.GetForegroundDrawList();
         ImGuiViewportPtr viewport = ImGui.GetMainViewport();
+        ConsoleStyle.EnsureInitialized();
+        const float rounding = 6f;
 
         // 1. If actively recording, show a subtle pulsing REC indicator in the top-right
         if (IsRecording)
@@ -1172,8 +1174,8 @@ public sealed class FlightRecorder : IDisposable
             float2 boxMin = new(recX, recY);
             float2 boxMax = new(recX + 140f, recY + 34f);
 
-            drawList.AddRectFilled(boxMin, boxMax, 0xCC111111, 6f);
-            drawList.AddRect(boxMin, boxMax, 0x66FFFFFF, 6f);
+            drawList.AddRectFilled(boxMin, boxMax, ConsoleStyle.ApplyAlpha(ConsoleStyle.PanelU32, 0.9f), rounding);
+            drawList.AddRect(boxMin, boxMax, ConsoleStyle.FrameU32, rounding);
 
             float pulse = 0.6f + 0.4f * MathF.Sin((float)ElapsedSeconds * 5f);
             uint dotColor = ImGui.GetColorU32(new float4(1f, 0.2f, 0.2f, pulse));
@@ -1192,14 +1194,14 @@ public sealed class FlightRecorder : IDisposable
             float2 fMin = new(fx, fy);
             float2 fMax = new(fx + barW, fy + barH);
 
-            drawList.AddRectFilled(fMin, fMax, 0xEE111111, 6f);
-            drawList.AddRect(fMin, fMax, 0x883399FF, 6f);
+            drawList.AddRectFilled(fMin, fMax, ConsoleStyle.ApplyAlpha(ConsoleStyle.PanelU32, 0.95f), rounding);
+            drawList.AddRect(fMin, fMax, ConsoleStyle.FrameU32, rounding);
 
             float pct = IsFinalizing ? FinalizeProgressPercent / 100f : 1f;
             float innerW = (barW - 8f) * pct;
             if (innerW > 0)
             {
-                drawList.AddRectFilled(new float2(fx + 4f, fy + 4f), new float2(fx + 4f + innerW, fy + barH - 4f), 0x553399FF, 4f);
+                drawList.AddRectFilled(new float2(fx + 4f, fy + 4f), new float2(fx + 4f + innerW, fy + barH - 4f), ConsoleStyle.FrameU32, 4f);
             }
 
             string finalText = IsFinalizing ? $"FINALIZING REPLAY {FinalizeProgressPercent}%" : "SAVING RECORDING...";
@@ -1220,18 +1222,12 @@ public sealed class FlightRecorder : IDisposable
             float2 bMin = new(centerX - bannerWidth * 0.5f, topY);
             float2 bMax = new(centerX + bannerWidth * 0.5f, topY + bannerHeight);
 
-            uint bgColor = _toastIsError
-                ? ImGui.GetColorU32(new float4(0.35f, 0.05f, 0.05f, 0.90f * alpha))
-                : ImGui.GetColorU32(new float4(0.08f, 0.12f, 0.18f, 0.90f * alpha));
+            uint bgColor = ConsoleStyle.ApplyAlpha(ConsoleStyle.PanelU32, 0.95f * alpha);
+            uint borderColor = ConsoleStyle.ApplyAlpha(_toastIsError ? ConsoleStyle.DangerU32 : ConsoleStyle.FrameU32, alpha);
+            uint textColor = ConsoleStyle.ApplyAlpha(ConsoleStyle.TextPrimaryU32, alpha);
 
-            uint borderColor = _toastIsError
-                ? ImGui.GetColorU32(new float4(1.0f, 0.3f, 0.3f, alpha))
-                : ImGui.GetColorU32(new float4(0.3f, 0.7f, 1.0f, alpha));
-
-            uint textColor = ImGui.GetColorU32(new float4(1f, 1f, 1f, alpha));
-
-            drawList.AddRectFilled(bMin, bMax, bgColor, 6f);
-            drawList.AddRect(bMin, bMax, borderColor, 6f);
+            drawList.AddRectFilled(bMin, bMax, bgColor, rounding);
+            drawList.AddRect(bMin, bMax, borderColor, rounding);
             drawList.AddText(new float2(bMin.X + 16f, bMin.Y + 11f), textColor, _toastText);
         }
     }

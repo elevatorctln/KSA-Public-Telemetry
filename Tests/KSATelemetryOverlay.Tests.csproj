@@ -19,7 +19,7 @@
 
 	<ItemGroup>
 		<ProjectReference Include="..\KSATelemetryOverlay.csproj" />
-		<Reference Include="$(ImportDir)KSA.dll;$(ImportDir)Brutal.*.dll" />
+		<Reference Include="$(ImportDir)KSA.dll;$(ImportDir)Brutal.*.dll;$(ImportDir)Planet.Render.Core.dll" />
 	</ItemGroup>
 
 </Project>

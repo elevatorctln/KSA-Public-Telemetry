@@ -1009,50 +1009,36 @@ public static class TelemetrySampler
         }
     }
 
-    /// Sums propellant mass and capacity across every tank on the vehicle, no need to differentiate.
+    private static readonly PropellantTally _propellant = new();
+
+    /// Sums the propellant the vehicle's engines can draw. Tanks that only feed RCS thrusters are left
+    /// out, as are ones no engine is plumbed to.
     private static void SamplePropellants(Vehicle vehicle, TelemetrySnapshot snapshot)
     {
         PartTree parts = vehicle.Parts;
-        if (parts?.Tanks is null || parts.Moles is null)
+        if (parts?.Moles is null)
         {
             return;
         }
 
-        ReadOnlySpan<MoleState> moleStates = parts.Moles.States;
-        Span<Tank> tanks = parts.Tanks.Modules;
+        ReadOnlySpan<MoleState> stores = parts.Moles.States;
+        _propellant.Begin(stores.Length);
 
-        float aggregateMass = 0f;
-        float aggregateCapacity = 0f;
-
-        for (int t = 0; t < tanks.Length; t++)
+        foreach (EngineController controller in parts.Modules.Get<EngineController>())
         {
-            List<Mole> moles = tanks[t].Moles;
-
-            for (int m = 0; m < moles.Count; m++)
+            foreach (Rocket rocket in controller.Rockets)
             {
-                Mole mole = moles[m];
-                int idx = mole.StatesIdx;
-                if (idx < 0 || idx >= moleStates.Length)
+                foreach (RocketCore core in rocket.Cores)
                 {
-                    continue;
+                    if (core is PlumbedCore { ResourceManager: { } feed } plumbed)
+                    {
+                        _propellant.Add(feed.ConsumptionOrder, plumbed.Mix, stores);
+                    }
                 }
-
-                float capacity = mole.GetStoredMass(mole.ContainerVolume);
-
-                if (capacity <= 0f)
-                {
-                    continue;
-                }
-
-                aggregateMass += moleStates[idx].Mass;
-                aggregateCapacity += capacity;
             }
         }
 
-        snapshot.PropellantCapacity = aggregateCapacity;
-        snapshot.PropellantFraction = aggregateCapacity > 0f
-            ? Math.Clamp(aggregateMass / aggregateCapacity, 0f, 1f)
-            : 0f;
+        snapshot.PropellantCapacity = _propellant.Capacity;
+        snapshot.PropellantFraction = _propellant.Fraction;
     }
-
 }

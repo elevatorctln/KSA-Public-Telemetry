@@ -260,6 +260,9 @@ public sealed class FfmpegEncoder : IDisposable
         _ => codec
     };
 
+    /// <summary>The display name without the part in brackets, for tight spaces.</summary>
+    public static string CodecShortName(string codec) => CodecDisplayName(codec).Split(" (")[0];
+
     private static string? _vaapiDevice;
 
     private static string VaapiDevice

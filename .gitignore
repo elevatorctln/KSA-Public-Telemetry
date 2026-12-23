@@ -404,3 +404,6 @@ info-for-agents/
 BrowserServerModule/
 
 # End of https://www.toptal.com/developers/gitignore/api/csharp
+
+# Reference footage
+/f9launch.webm

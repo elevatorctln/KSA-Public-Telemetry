@@ -8,7 +8,7 @@
 		<Nullable>enable</Nullable>
 		<LangVersion>latest</LangVersion>
 		<AllowUnsafeBlocks>true</AllowUnsafeBlocks>
-		<Version>1.1.0</Version>
+		<Version>1.3.0</Version>
 		<CopyLocalLockFileAssemblies>false</CopyLocalLockFileAssemblies>
 		<DefaultItemExcludes>$(DefaultItemExcludes);BrowserServerModule\**;Tests\**</DefaultItemExcludes>
 	</PropertyGroup>

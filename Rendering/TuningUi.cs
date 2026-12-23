@@ -1,5 +1,6 @@
 using Brutal.ImGuiApi;
 using Brutal.Numerics;
+using KSA;
 using KSATelemetryOverlay.Config;
 
 namespace KSATelemetryOverlay.Rendering;
@@ -7,7 +8,7 @@ namespace KSATelemetryOverlay.Rendering;
 /// debug window for tuning overlay appearance and animation.
 public static class TuningUi
 {
-    private const float SliderWidth = 150f;
+    private static float SliderWidth => 150f * ImGuiHelper.InterfaceScale;
 
     private static bool _open;
     private static OverlayRenderer? _renderer;
@@ -27,14 +28,52 @@ public static class TuningUi
             return;
         }
 
-        ImGui.SetNextWindowSize(new float2(420f, 620f), ImGuiCond.FirstUseEver);
-
-        if (ImGui.Begin("Overlay tuning"u8, ref _open))
+        try
         {
-            DrawContent();
+            DrawPinnedWindow();
+        }
+        catch (Exception ex)
+        {
+            // Built on the game's own window style, like the settings window
+            _open = false;
+            Console.WriteLine($"[KSATelemetryOverlay] closed the tuning window after an error: {ex}");
+        }
+    }
+
+    private static void DrawPinnedWindow()
+    {
+        if (!ConsoleStyle.BeginWindow("KSATelemetryOverlayTuning", "OVERLAY TUNING", "KSA-TLM",
+            ref _open, new float2(480f, 520f) * ImGuiHelper.InterfaceScale,
+            ImGuiWindowFlags.NoScrollbar | ImGuiWindowFlags.NoScrollWithMouse))
+        {
+            return;
         }
 
-        ImGui.End();
+        try
+        {
+            ConsoleStyle.BeginBody();
+            ConsoleStyle.PushWidgetStyle();
+
+            try
+            {
+                ImGui.PushTextWrapPos(0f);
+                DrawContent();
+                ImGui.PopTextWrapPos();
+            }
+            finally
+            {
+                ConsoleStyle.PopWidgetStyle();
+                ConsoleStyle.EndBody();
+            }
+
+            ConsoleStyle.BeginFooter();
+            ConsoleStyle.FooterStatus("CHANGES SAVE AUTOMATICALLY", pending: false);
+            ConsoleStyle.EndFooter();
+        }
+        finally
+        {
+            ConsoleStyle.EndWindow();
+        }
     }
 
     private static void DrawContent()
@@ -63,8 +102,6 @@ public static class TuningUi
             Console.WriteLine("[KSATelemetryOverlay] tuning dump:\n" + dump);
             ImGui.SetClipboardText(dump);
         }
-
-        ImGui.TextDisabled("Changes apply live and are saved to config.json."u8);
 
         if (ImGui.CollapsingHeader("Intro sequence"u8, ImGuiTreeNodeFlags.DefaultOpen))
         {

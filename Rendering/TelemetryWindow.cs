@@ -41,6 +41,28 @@ public sealed class TelemetryWindow : ImGuiWindow, IStaticWindow
         }
     }
 
+    /// The game's full window style has a minimum size far larger than a gauge, so this keeps the
+    /// plain window and gives it the same colours.
+    void IStaticWindow.OnDrawUi(IGameViewport viewport)
+    {
+        ConsoleStyle.PushWidgetStyle();
+        ImGui.PushStyleColor(ImGuiCol.WindowBg, ConsoleStyle.Panel);
+        ImGui.PushStyleColor(ImGuiCol.TitleBg, ConsoleStyle.PanelRaised);
+        ImGui.PushStyleColor(ImGuiCol.TitleBgActive, ConsoleStyle.PanelRaised);
+        ImGui.PushStyleVar(ImGuiStyleVar.WindowRounding, ConsoleStyle.WindowRoundingPx);
+
+        try
+        {
+            OnDrawUi(viewport);
+        }
+        finally
+        {
+            ImGui.PopStyleVar();
+            ImGui.PopStyleColor(3);
+            ConsoleStyle.PopWidgetStyle();
+        }
+    }
+
     public override void DrawContent(IViewport viewport)
     {
         LastPosition = ImGui.GetWindowPos();
