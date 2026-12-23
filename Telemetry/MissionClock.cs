@@ -14,6 +14,8 @@ public sealed class MissionClock
     public bool LiftoffThisFrame { get; private set; }
 
     public bool EpochInferred { get; private set; }
+    /// True once the vehicle has been seen on the ground, so its liftoff will be observed live.
+    public bool SawGrounded => _sawGrounded;
     public bool HasCountdown => _hasCountdown && !_hasLiftoff;
     public double CountdownZero => _countdownZero;
 

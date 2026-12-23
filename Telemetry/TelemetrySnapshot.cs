@@ -58,7 +58,7 @@ public sealed class TelemetrySnapshot
     public float AmbientDensity;
     public float DynamicPressure;
     public float MaxDynamicPressure;
-    public readonly List<EngineSample> Engines = new(16);
+    public readonly List<EngineSample> Engines = [];
     public float PropellantFraction;
     public float PropellantCapacity;
     public int BurningEngineCount;
@@ -111,6 +111,14 @@ public sealed class TelemetrySnapshot
     /// <summary>Copies every field into <paramref name="target"/>, reusing its engine list.</summary>
     public void CopyTo(TelemetrySnapshot target)
     {
+        CopyFieldsTo(target);
+        target.Engines.Clear();
+        target.Engines.AddRange(Engines);
+    }
+
+    /// <summary>Everything but the engine list.</summary>
+    public void CopyFieldsTo(TelemetrySnapshot target)
+    {
         target.HasVehicle = HasVehicle;
         target.OnRails = OnRails;
         target.HasSurfaceContact = HasSurfaceContact;
@@ -150,10 +158,5 @@ public sealed class TelemetrySnapshot
         target.CountingDown = CountingDown;
         target.Downrange = Downrange;
         target.Events = Events;
-        target.Engines.Clear();
-        for (int i = 0; i < Engines.Count; i++)
-        {
-            target.Engines.Add(Engines[i]);
-        }
     }
 }

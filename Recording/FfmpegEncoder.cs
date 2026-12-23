@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading.Tasks;
 
@@ -16,6 +17,7 @@ namespace KSATelemetryOverlay.Recording;
 public sealed class FfmpegEncoder : IDisposable
 {
     private const string LogPrefix = "[FlightRecorder:FFmpeg] ";
+    private const int MaxErrorLog = 16384;
 
     private Process? _process;
     private Stream? _stdinStream;
@@ -36,6 +38,8 @@ public sealed class FfmpegEncoder : IDisposable
     public string? OutputPath => _outputPath;
 
     // Probed hardware codec, cached so the probe runs once per ffmpeg binary
+    // The probe takes seconds, so it has a lock of its own: the UI reads the cache every frame
+    private static readonly object _probeLock = new();
     private static readonly object _codecLock = new();
     private static string? _cachedBestCodec;
     private static string? _cachedFfmpegPath;
@@ -172,11 +176,11 @@ public sealed class FfmpegEncoder : IDisposable
     /// </summary>
     public static string DetectBestCodec(string ffmpegPath)
     {
-        lock (_codecLock)
+        lock (_probeLock)
         {
-            if (_cachedBestCodec != null && string.Equals(_cachedFfmpegPath, ffmpegPath, StringComparison.Ordinal))
+            if (TryGetCachedCodec(ffmpegPath, out string cached))
             {
-                return _cachedBestCodec;
+                return cached;
             }
 
             string[] candidates = OperatingSystem.IsLinux()
@@ -194,8 +198,12 @@ public sealed class FfmpegEncoder : IDisposable
             }
 
             Console.WriteLine(LogPrefix + $"using encoder: {best}");
-            _cachedBestCodec = best;
-            _cachedFfmpegPath = ffmpegPath;
+            lock (_codecLock)
+            {
+                _cachedBestCodec = best;
+                _cachedFfmpegPath = ffmpegPath;
+            }
+
             return best;
         }
     }
@@ -252,6 +260,9 @@ public sealed class FfmpegEncoder : IDisposable
         _ => codec
     };
 
+    /// <summary>The display name without the part in brackets, for tight spaces.</summary>
+    public static string CodecShortName(string codec) => CodecDisplayName(codec).Split(" (")[0];
+
     private static string? _vaapiDevice;
 
     private static string VaapiDevice
@@ -285,8 +296,22 @@ public sealed class FfmpegEncoder : IDisposable
     /// VAAPI needs the frames uploaded to the GPU, which is why it can't use a plain -pix_fmt.
     /// </summary>
     private static string OutputFilter(string codec) => codec == "h264_vaapi"
-        ? "format=nv12,hwupload"
-        : "format=yuv420p";
+        ? $"{ToBt709("nv12")},{TagBt709},hwupload"
+        : $"{ToBt709("yuv420p")},{TagBt709}";
+
+    /// <summary>
+    /// FFmpeg converts RGB with the standard-definition matrix unless told otherwise, while players
+    /// assume BT.709 for HD video, which shifts the colours. Convert to BT.709 and label it.
+    /// </summary>
+    private static string ToBt709(string pixelFormat) => $"scale=out_color_matrix=bt709:out_range=tv,format={pixelFormat}";
+
+    private const string TagBt709 = "setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709";
+
+    /// <summary>
+    /// Leaves only warnings and errors: progress lines would push the message that explains a
+    /// failure out of the log.
+    /// </summary>
+    private static readonly string[] _quiet = ["-y", "-hide_banner", "-nostats", "-loglevel", "warning"];
 
     /// <summary>
     /// Encoder settings. The intermediate (clean) pass runs live, so it favours speed and keeps
@@ -342,7 +367,7 @@ public sealed class FfmpegEncoder : IDisposable
     /// </summary>
     public bool Start(string ffmpegPath, string outputPath, int width, int height, int fps, string codec)
     {
-        List<string> args = ["-y"];
+        List<string> args = [.. _quiet];
         args.AddRange(GlobalArgs(codec));
         args.AddRange(["-f", "rawvideo", "-pix_fmt", "rgba", "-s", $"{width & ~1}x{height & ~1}", "-r", fps.ToString(CultureInfo.InvariantCulture), "-i", "-"]);
         args.AddRange(["-vf", OutputFilter(codec)]);
@@ -363,7 +388,7 @@ public sealed class FfmpegEncoder : IDisposable
     {
         bool hasAudio = !string.IsNullOrEmpty(audioPath) && File.Exists(audioPath);
 
-        List<string> args = ["-y"];
+        List<string> args = [.. _quiet];
         args.AddRange(GlobalArgs(codec));
         args.AddRange(["-i", cleanVideoPath]);
         args.AddRange(["-f", "rawvideo", "-pix_fmt", "rgba", "-s", $"{width & ~1}x{height & ~1}", "-r", fps.ToString(CultureInfo.InvariantCulture), "-i", "-"]);
@@ -373,7 +398,7 @@ public sealed class FfmpegEncoder : IDisposable
         }
 
         // yuv444 keeps the HUD text free of chroma fringes until the final conversion
-        string graph = $"[0:v][1:v]overlay=0:0:format=yuv444:alpha=premultiplied:eof_action=repeat,{OutputFilter(codec)}[v]";
+        string graph = $"[1:v]{ToBt709("yuva444p")}[hud];[0:v][hud]overlay=0:0:format=yuv444:alpha=straight:eof_action=repeat,{OutputFilter(codec)}[v]";
         if (hasAudio)
         {
             graph += ";" + AudioDelayFilter("2:a", audioOffsetSeconds);
@@ -490,9 +515,12 @@ public sealed class FfmpegEncoder : IDisposable
                 {
                     lock (_errorLog)
                     {
-                        if (_errorLog.Length < 16384)
+                        _errorLog.AppendLine(e.Data);
+
+                        // Keep the end: the last lines are the ones that explain a failure
+                        if (_errorLog.Length > MaxErrorLog)
                         {
-                            _errorLog.AppendLine(e.Data);
+                            _errorLog.Remove(0, _errorLog.Length - MaxErrorLog);
                         }
                     }
                 }
@@ -545,6 +573,33 @@ public sealed class FfmpegEncoder : IDisposable
         {
             Console.WriteLine(LogPrefix + $"write error: {ex.Message}");
             return false;
+        }
+    }
+
+    /// <summary>
+    /// Turns rendered overlay pixels, whose colour is already multiplied by their opacity, into plain
+    /// ones. FFmpeg's own blending of premultiplied video darkens it by the black level.
+    /// </summary>
+    public static void Unpremultiply(Span<byte> rgba)
+    {
+        // Most of an overlay is empty, so look at whole pixels before touching their channels
+        Span<uint> pixels = MemoryMarshal.Cast<byte, uint>(rgba);
+
+        for (int i = 0; i < pixels.Length; i++)
+        {
+            uint pixel = pixels[i];
+            uint alpha = pixel >> 24;
+
+            if (alpha is 0 or 255)
+            {
+                continue;
+            }
+
+            uint half = alpha / 2;
+            uint r = Math.Min(255u, ((pixel & 0xFF) * 255 + half) / alpha);
+            uint g = Math.Min(255u, (((pixel >> 8) & 0xFF) * 255 + half) / alpha);
+            uint b = Math.Min(255u, (((pixel >> 16) & 0xFF) * 255 + half) / alpha);
+            pixels[i] = (alpha << 24) | (b << 16) | (g << 8) | r;
         }
     }
 

@@ -15,11 +15,9 @@ public sealed class NotificationPanel : IOverlayPanel
     private const float LabelGap = 8f;
     private const float EntryGap = 1f;
     public const float BannerNotch = 16f;
-    private const float LabelSizeMultiplier = 15f / 11f;
-    private const float ExplainerSizeMultiplier = 14f / 16f;
 
-    private static float LabelFontSize => OverlayFonts.LabelSize * LabelSizeMultiplier;
-    private static float ExplainerFontSize => OverlayFonts.BodySize * ExplainerSizeMultiplier;
+    private static float LabelFontSize => OverlayFonts.BannerSize;
+    private static float ExplainerFontSize => OverlayFonts.BannerSize;
 
     private sealed class Entry(MissionEvent missionEvent)
     {

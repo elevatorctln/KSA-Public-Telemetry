@@ -1,5 +1,6 @@
 using Brutal.ImGuiApi;
 using Brutal.Numerics;
+using KSA;
 using KSATelemetryOverlay.Config;
 
 namespace KSATelemetryOverlay.Rendering;
@@ -7,7 +8,7 @@ namespace KSATelemetryOverlay.Rendering;
 /// debug window for tuning overlay appearance and animation.
 public static class TuningUi
 {
-    private const float SliderWidth = 150f;
+    private static float SliderWidth => 150f * ImGuiHelper.InterfaceScale;
 
     private static bool _open;
     private static OverlayRenderer? _renderer;
@@ -27,14 +28,52 @@ public static class TuningUi
             return;
         }
 
-        ImGui.SetNextWindowSize(new float2(420f, 620f), ImGuiCond.FirstUseEver);
-
-        if (ImGui.Begin("Overlay tuning"u8, ref _open))
+        try
         {
-            DrawContent();
+            DrawPinnedWindow();
+        }
+        catch (Exception ex)
+        {
+            // Built on the game's own window style, like the settings window
+            _open = false;
+            Console.WriteLine($"[KSATelemetryOverlay] closed the tuning window after an error: {ex}");
+        }
+    }
+
+    private static void DrawPinnedWindow()
+    {
+        if (!ConsoleStyle.BeginWindow("KSATelemetryOverlayTuning", "OVERLAY TUNING", "KSA-TLM",
+            ref _open, new float2(480f, 520f) * ImGuiHelper.InterfaceScale,
+            ImGuiWindowFlags.NoScrollbar | ImGuiWindowFlags.NoScrollWithMouse))
+        {
+            return;
         }
 
-        ImGui.End();
+        try
+        {
+            ConsoleStyle.BeginBody();
+            ConsoleStyle.PushWidgetStyle();
+
+            try
+            {
+                ImGui.PushTextWrapPos(0f);
+                DrawContent();
+                ImGui.PopTextWrapPos();
+            }
+            finally
+            {
+                ConsoleStyle.PopWidgetStyle();
+                ConsoleStyle.EndBody();
+            }
+
+            ConsoleStyle.BeginFooter();
+            ConsoleStyle.FooterStatus("CHANGES SAVE AUTOMATICALLY", pending: false);
+            ConsoleStyle.EndFooter();
+        }
+        finally
+        {
+            ConsoleStyle.EndWindow();
+        }
     }
 
     private static void DrawContent()
@@ -64,8 +103,6 @@ public static class TuningUi
             ImGui.SetClipboardText(dump);
         }
 
-        ImGui.TextDisabled("Changes apply live and are saved to config.json."u8);
-
         if (ImGui.CollapsingHeader("Intro sequence"u8, ImGuiTreeNodeFlags.DefaultOpen))
         {
             ImGui.TextDisabled("Stage starts and lengths are in seconds, before the scale."u8);
@@ -92,11 +129,13 @@ public static class TuningUi
 
         if (ImGui.CollapsingHeader("Layout"u8))
         {
-            ImGui.TextDisabled("Edge gutter above knee gap sits the gauges against the slope."u8);
+            ImGui.TextDisabled("Gauges shrink to keep the clock clearance. A negative knee gap tucks the slope under them."u8);
             changed |= Slider("Edge gutter x", ref Tuning.PanelEdgeMarginX, 0f, 160f, "%.0f"u8);
+            changed |= Slider("Gauge gutter x", ref Tuning.GaugeEdgeMarginX, 0f, 200f, "%.0f"u8);
+            changed |= Slider("Clock clearance", ref Tuning.CentreClearance, 0f, 400f, "%.0f"u8);
             changed |= Slider("Edge gutter y", ref Tuning.PanelEdgeMarginY, 0f, 160f, "%.0f"u8);
             changed |= Slider("Menu bar clearance", ref Tuning.MenuBarClearance, 0f, 80f, "%.0f"u8);
-            changed |= Slider("Knee gap", ref Tuning.BoxPadding, 0f, 120f, "%.0f"u8);
+            changed |= Slider("Knee gap", ref Tuning.BoxPadding, -120f, 120f, "%.0f"u8);
             changed |= Slider("Panel gap", ref Tuning.PanelGap, 0f, 60f, "%.0f"u8);
             changed |= Slider("Signal notice gap", ref Tuning.SignalNoticeGap, 0f, 120f, "%.0f"u8);
             changed |= Slider("Signal notice fade s", ref Tuning.SignalNoticeFadeSeconds, 0.02f, 1.5f);
@@ -106,11 +145,22 @@ public static class TuningUi
         {
             changed |= Slider("Shelf height", ref Tuning.BoxHeight, 60f, 400f, "%.0f"u8);
             changed |= Slider("Fade height x", ref Tuning.FadeHeightFactor, 0.5f, 2.5f);
+            changed |= Slider("Fade curve", ref Tuning.FadeCurve, 0.5f, 3f);
             changed |= Slider("Diagonal slope", ref Tuning.DiagonalSlope, 0.1f, 3f);
             changed |= Slider("Corner radius", ref Tuning.BoxCornerRadius, 0f, 150f, "%.0f"u8);
             changed |= Slider("Side margin", ref Tuning.SideMargin, 0f, 40f, "%.0f"u8);
             changed |= Slider("Min flat width", ref Tuning.MinBoxFlatWidth, 0f, 500f, "%.0f"u8);
             changed |= Slider("Gradient floor", ref Tuning.ShelfFloorFraction, 0f, 1f);
+        }
+
+        if (ImGui.CollapsingHeader("Timeline"u8))
+        {
+            ImGui.TextDisabled("Bend 0 keeps the line flat. It is fully curved once the flight reaches the end altitude."u8);
+            changed |= Slider("Bend", ref Tuning.TimelineBend, 0f, 1f);
+            changed |= Slider("Bend start km", ref Tuning.TimelineBendStartKm, 0f, 500f, "%.0f"u8);
+            changed |= Slider("Bend end km", ref Tuning.TimelineBendEndKm, 1f, 1000f, "%.0f"u8);
+            changed |= Slider("Bend radius", ref Tuning.TimelineRadius, 500f, 6000f, "%.0f"u8);
+            changed |= Slider("Gauge overlap", ref Tuning.TimelineOverlap, -100f, 200f, "%.0f"u8);
         }
 
         if (ImGui.CollapsingHeader("Engine cluster"u8))
@@ -121,6 +171,10 @@ public static class TuningUi
             changed |= Slider("Neighbour fill", ref Tuning.NeighbourFillFraction, 0.2f, 1.2f);
             changed |= Slider("Envelope margin", ref Tuning.EnvelopeMargin, 0f, 30f, "%.1f"u8);
             changed |= Slider("Single dot radius", ref Tuning.SingleEngineRadius, 0.05f, 1f);
+            changed |= Slider("Single engine glow", ref Tuning.GlowStrength, 0f, 1f);
+            changed |= Slider("Glow in s", ref Tuning.GlowInSeconds, 0.05f, 5f);
+            changed |= Slider("Glow out s", ref Tuning.GlowOutSeconds, 0.05f, 5f);
+            changed |= Slider("Max dot radius", ref Tuning.MaxDotRadius, 0.05f, 1f);
             changed |= Slider("Min dot radius", ref Tuning.MinDotRadius, 0.5f, 15f, "%.1f"u8);
 
             ImGui.TextDisabled("Pop in"u8);

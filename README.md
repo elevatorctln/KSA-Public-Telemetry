@@ -23,6 +23,8 @@ This features relies on ffmpeg being present on the user's machine and either li
 
 **IMPORTANT:** In order to use the flight recorder properly, the "pixel culling" setting in KSA's graphics options must be disabled. When enabled, the game behind the UI elements is not rendered at all so they will appear as black squares in the replay.
 
+**Known issue:** replays are captured before the game's final color processing and anti-aliasing, so bright areas like engine plumes can look different in the video than they did in-game.
+
 ## Installation
 
 I recommend installing via [Borea](https://ksamodding.github.io/Borea/mod/KSATelemetryOverlay/). Alternatively you can download from Github or from [Spacedock](https://spacedock.info/mod/4552/Webcast%20Telemetry%20Overlay).
@@ -42,7 +44,7 @@ enabled = true
 
 ## Settings
 
-Toggle the overlay on and off using the **numpad period** key by default. This can be configured in the config file or the settings menu.
+The overlay is off when you first install the mod. Toggle it on and off using the **numpad period** key by default. This can be configured in the config file or the settings menu.
 
 Settings are saved to `Documents/My Games/Kitten Space Agency/KSATelemetryOverlay/config.json`, which is safe to edit by hand if your heart so desires.
 

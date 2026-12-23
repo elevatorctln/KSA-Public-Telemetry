@@ -29,32 +29,31 @@ public sealed unsafe class VulkanOverlayCompositor : IDisposable
         ImDrawDataPtr drawData,
         CommandBuffer commandBuffer,
         VkPipeline pipeline,
-        VkRenderPass renderPass,
         VkSampleCountFlags sampleCount);
 
+    // The game's ImGui backend builds pipelines for dynamic rendering (a colour format instead of a
+    // VkRenderPass), so the overlay has to be drawn between BeginRendering and EndRendering.
     private static readonly MethodInfo? _createPipelineMethod = typeof(ImGuiBackendVulkanImpl).GetMethod(
         "CreatePipeline",
         BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Instance,
         null,
-        [typeof(VkRenderPass), typeof(int), typeof(VkSampleCountFlags), typeof(string)],
+        [typeof(VkFormat), typeof(VkSampleCountFlags), typeof(string)],
         null);
 
     private static readonly MethodInfo? _destroyBuffersMethod = typeof(ImGuiBackendVulkanImpl).GetMethod(
         "DestroyWindowRenderBuffers",
         BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Instance);
 
-    private static readonly MethodInfo? _renderDrawData5Method = typeof(ImGuiBackendVulkanImpl).GetMethod(
+    private static readonly MethodInfo? _renderDrawDataMethod = typeof(ImGuiBackendVulkanImpl).GetMethod(
         "RenderDrawData",
         BindingFlags.NonPublic | BindingFlags.Instance,
         null,
-        [typeof(ImDrawDataPtr), typeof(CommandBuffer), typeof(VkPipeline), typeof(VkRenderPass), typeof(VkSampleCountFlags)],
+        [typeof(ImDrawDataPtr), typeof(CommandBuffer), typeof(VkPipeline), typeof(VkSampleCountFlags)],
         null);
 
     private RenderDrawDataFn? _renderDrawDataDelegate;
 
-    private VkRenderPass _renderPass;
     private VkImageView _imageView;
-    private VkFramebuffer _framebuffer;
     private VkPipeline _pipeline;
     private ImGuiContextPtr _recorderContext;
 
@@ -188,77 +187,22 @@ public sealed unsafe class VulkanOverlayCompositor : IDisposable
             };
             _imageView = renderer.Device.CreateImageView(in viewInfo, default);
 
-            // 2. Create VkRenderPass (LoadOp.Clear clears background to (0,0,0,0) transparent)
-            VkAttachmentDescription attachment = new()
+            // 2. Create ImGui graphics pipeline for dynamic rendering into the overlay format
+            if (_createPipelineMethod == null || _renderDrawDataMethod == null)
             {
-                Format = format,
-                Samples = VkSampleCountFlags._1Bit,
-                LoadOp = VkAttachmentLoadOp.Clear,
-                StoreOp = VkAttachmentStoreOp.Store,
-                StencilLoadOp = VkAttachmentLoadOp.DontCare,
-                StencilStoreOp = VkAttachmentStoreOp.DontCare,
-                InitialLayout = VkImageLayout.ColorAttachmentOptimal,
-                FinalLayout = VkImageLayout.ColorAttachmentOptimal
-            };
-
-            VkAttachmentReference colorRef = new()
-            {
-                Attachment = 0,
-                Layout = VkImageLayout.ColorAttachmentOptimal
-            };
-
-            VkSubpassDescription subpass = new()
-            {
-                PipelineBindPoint = VkPipelineBindPoint.Graphics,
-                ColorAttachmentCount = 1,
-                ColorAttachments = &colorRef,
-                DepthStencilAttachment = null
-            };
-
-            VkRenderPassCreateInfo rpInfo = new()
-            {
-                AttachmentCount = 1,
-                Attachments = &attachment,
-                SubpassCount = 1,
-                Subpasses = &subpass,
-                DependencyCount = 0,
-                Dependencies = null
-            };
-            _renderPass = renderer.Device.CreateRenderPass(in rpInfo, default);
-
-            // 3. Create VkFramebuffer
-            VkImageView viewHandle = _imageView;
-            VkFramebufferCreateInfo fbInfo = new()
-            {
-                RenderPass = _renderPass,
-                AttachmentCount = 1,
-                Attachments = &viewHandle,
-                Width = width,
-                Height = height,
-                Layers = 1
-            };
-            _framebuffer = renderer.Device.CreateFramebuffer(in fbInfo, default);
-
-            // 4. Create ImGui graphics pipeline matching our render pass
-            if (_createPipelineMethod != null)
-            {
-                _pipeline = (VkPipeline)_createPipelineMethod.Invoke(
-                    ImGuiBackend.Vulkan, [_renderPass, 0, VkSampleCountFlags._1Bit, "RecorderImGui"])!;
-            }
-            else
-            {
-                Console.WriteLine(LogPrefix + "could not find CreatePipeline method on ImGuiBackendVulkanImpl");
+                Console.WriteLine(LogPrefix + "could not find CreatePipeline/RenderDrawData on ImGuiBackendVulkanImpl");
+                DisposeResources(renderer);
                 return false;
             }
 
-            // 5. Create delegate for 5-param RenderDrawData
-            if (_renderDrawDataDelegate == null && _renderDrawData5Method != null)
-            {
-                _renderDrawDataDelegate = (RenderDrawDataFn)_renderDrawData5Method.CreateDelegate(
-                    typeof(RenderDrawDataFn), ImGuiBackend.Vulkan);
-            }
+            _pipeline = (VkPipeline)_createPipelineMethod.Invoke(
+                ImGuiBackend.Vulkan, [format, VkSampleCountFlags._1Bit, "RecorderImGui"])!;
 
-            // 6. Create independent Dear ImGui context sharing game font atlas
+            // 3. Create delegate for the RenderDrawData overload that takes a pipeline
+            _renderDrawDataDelegate ??= (RenderDrawDataFn)_renderDrawDataMethod.CreateDelegate(
+                typeof(RenderDrawDataFn), ImGuiBackend.Vulkan);
+
+            // 4. Create independent Dear ImGui context sharing game font atlas
             if (_recorderContext.IsNull())
             {
                 ImGuiIOPtr mainIo = ImGui.GetIO();
@@ -275,7 +219,7 @@ public sealed unsafe class VulkanOverlayCompositor : IDisposable
                 ImGui.SetCurrentContext(prevCtx);
             }
 
-            // 7. Allocate isolated ViewportData structures for vertex buffer uploads
+            // 5. Allocate isolated ViewportData structures for vertex buffer uploads
             if (_viewportData.Length != subFrames)
             {
                 Type vpType = typeof(ImGuiBackendVulkanImpl).Assembly.GetType("KSA.ImGuiBackendVulkanImpl+ViewportData")!;
@@ -314,7 +258,7 @@ public sealed unsafe class VulkanOverlayCompositor : IDisposable
         bool drawHud,
         int subFrame)
     {
-        if (!_resourcesAllocated || _pipeline.IsNull() || _framebuffer.IsNull() || _renderPass.IsNull() || _recorderContext.IsNull() ||
+        if (!_resourcesAllocated || _pipeline.IsNull() || _imageView.IsNull() || _recorderContext.IsNull() ||
             subFrame < 0 || subFrame >= _viewportData.Length)
         {
             return false;
@@ -371,30 +315,43 @@ public sealed unsafe class VulkanOverlayCompositor : IDisposable
                 }
             }
 
-            // 2. Begin RenderPass with LoadOp.Clear -> clears entire image to (0,0,0,0) transparent
-            VkClearValue clearVal = new()
+            // 2. Begin rendering with LoadOp.Clear -> clears entire image to (0,0,0,0) transparent
+            VkRenderingAttachmentInfo colorAttachment = new()
             {
-                Color = new VkClearColorValue { Float32 = new float4(0f, 0f, 0f, 0f) }
+                ImageView = _imageView,
+                ImageLayout = VkImageLayout.ColorAttachmentOptimal,
+                LoadOp = VkAttachmentLoadOp.Clear,
+                StoreOp = VkAttachmentStoreOp.Store,
+                ClearValue = new VkClearValue
+                {
+                    Color = new VkClearColorValue { Float32 = new float4(0f, 0f, 0f, 0f) }
+                }
             };
 
-            VkRenderPassBeginInfo beginInfo = new()
+            VkRenderingInfo renderingInfo = new()
             {
-                RenderPass = _renderPass,
-                Framebuffer = _framebuffer,
                 RenderArea = new VkRect2D(width, height),
-                ClearValueCount = 1,
-                ClearValues = &clearVal
+                LayerCount = 1,
+                ColorAttachmentCount = 1,
+                ColorAttachments = &colorAttachment
             };
 
-            commandBuffer.BeginRenderPass(in beginInfo, VkSubpassContents.Inline);
+            commandBuffer.BeginRendering(in renderingInfo);
 
             // 3. Draw overlay if we have draw data
-            if (!drawData.IsNull() && drawData.CmdListsCount > 0 && drawData.TotalVtxCount > 0)
+            // (EndRendering must be recorded even if the draw throws, or the game's own pass would nest inside ours)
+            try
             {
-                _renderDrawDataDelegate?.Invoke(drawData, commandBuffer, _pipeline, _renderPass, VkSampleCountFlags._1Bit);
+                if (!drawData.IsNull() && drawData.CmdListsCount > 0 && drawData.TotalVtxCount > 0)
+                {
+                    _renderDrawDataDelegate?.Invoke(drawData, commandBuffer, _pipeline, VkSampleCountFlags._1Bit);
+                }
+            }
+            finally
+            {
+                commandBuffer.EndRendering();
             }
 
-            commandBuffer.EndRenderPass();
             return true;
         }
         catch (Exception ex)
@@ -534,18 +491,6 @@ public sealed unsafe class VulkanOverlayCompositor : IDisposable
                     _pipeline = default;
                 }
 
-                if (!_framebuffer.IsNull())
-                {
-                    renderer.Device.DestroyFramebuffer(_framebuffer, default);
-                    _framebuffer = default;
-                }
-
-                if (!_renderPass.IsNull())
-                {
-                    renderer.Device.DestroyRenderPass(_renderPass, default);
-                    _renderPass = default;
-                }
-
                 if (!_imageView.IsNull())
                 {
                     renderer.Device.DestroyImageView(_imageView, default);
@@ -629,6 +574,11 @@ public sealed unsafe class VulkanOverlayCompositor : IDisposable
         try
         {
             Renderer renderer = Program.GetRenderer();
+            if (_resourcesAllocated)
+            {
+                renderer.Device.WaitIdle();
+            }
+
             DisposeFinalizerResources(renderer);
         }
         catch

@@ -33,6 +33,8 @@ public static class GameCaptureHook
 
     private static Harmony? _harmony;
     private static bool _installed;
+    private static bool _installFailed;
+    private static int _usageFlagsPatched;
     private static FieldInfo? _offscreenField;
     private static AccessTools.FieldRef<Program, RenderTarget>? _offscreenRef;
 
@@ -185,15 +187,15 @@ public static class GameCaptureHook
 
     public static void Install()
     {
-        if (_installed) return;
+        // A game version the hook doesn't fit won't start fitting later, and this is asked every frame
+        if (_installed || _installFailed) return;
 
         try
         {
             _offscreenField = typeof(Program).GetField("_offscreenTarget", BindingFlags.Instance | BindingFlags.NonPublic);
             if (_offscreenField is null)
             {
-                ErrorMessage = "Could not find Program._offscreenTarget field";
-                Console.WriteLine(LogPrefix + ErrorMessage);
+                InstallFailed("could not find Program._offscreenTarget");
                 return;
             }
 
@@ -207,20 +209,29 @@ public static class GameCaptureHook
             // 1. Patch RenderTarget.CreateColorImage to include VK_IMAGE_USAGE_TRANSFER_SRC_BIT
             MethodInfo? createColorImage = typeof(RenderTarget).GetMethod(
                 "CreateColorImage", BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public);
-            if (createColorImage != null)
+            if (createColorImage is null)
             {
-                MethodInfo cciTranspiler = typeof(GameCaptureHook).GetMethod(
-                    nameof(CreateColorImageTranspile), BindingFlags.Static | BindingFlags.NonPublic)!;
-                _harmony.Patch(createColorImage, transpiler: new HarmonyMethod(cciTranspiler));
+                InstallFailed("could not find RenderTarget.CreateColorImage");
+                return;
             }
 
-            // 2. Patch Program.RenderGame before ImGui renderpass
+            MethodInfo cciTranspiler = typeof(GameCaptureHook).GetMethod(
+                nameof(CreateColorImageTranspile), BindingFlags.Static | BindingFlags.NonPublic)!;
+            _usageFlagsPatched = 0;
+            _harmony.Patch(createColorImage, transpiler: new HarmonyMethod(cciTranspiler));
+
+            if (_usageFlagsPatched != 1)
+            {
+                InstallFailed("RenderTarget.CreateColorImage has changed");
+                return;
+            }
+
+            // 2. Patch Program.RenderGame before ImGui rendering begins
             MethodInfo? targetMethod = typeof(Program).GetMethod(
                 "RenderGame", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
             if (targetMethod is null)
             {
-                ErrorMessage = "Could not find Program.RenderGame method";
-                Console.WriteLine(LogPrefix + ErrorMessage);
+                InstallFailed("could not find Program.RenderGame");
                 return;
             }
 
@@ -231,12 +242,15 @@ public static class GameCaptureHook
             // 3. Patch PartSelectedRenderer.Run to capture pristine 3D scene before yellow hover highlight is drawn
             MethodInfo? partSelectedRun = typeof(PartSelectedRenderer).GetMethod(
                 nameof(PartSelectedRenderer.Run), BindingFlags.Static | BindingFlags.Public);
-            if (partSelectedRun != null)
+            if (partSelectedRun is null)
             {
-                MethodInfo preHook = typeof(GameCaptureHook).GetMethod(
-                    nameof(PartSelectedRendererPreHook), BindingFlags.Static | BindingFlags.NonPublic)!;
-                _harmony.Patch(partSelectedRun, prefix: new HarmonyMethod(preHook));
+                InstallFailed("could not find PartSelectedRenderer.Run");
+                return;
             }
+
+            MethodInfo preHook = typeof(GameCaptureHook).GetMethod(
+                nameof(PartSelectedRendererPreHook), BindingFlags.Static | BindingFlags.NonPublic)!;
+            _harmony.Patch(partSelectedRun, prefix: new HarmonyMethod(preHook));
 
             _installed = true;
             Console.WriteLine(LogPrefix + "installed hardware capture hook on Program.RenderGame");
@@ -250,9 +264,35 @@ public static class GameCaptureHook
         }
         catch (Exception ex)
         {
-            ErrorMessage = ex.Message;
-            Console.WriteLine(LogPrefix + $"failed to install: {ex.Message}");
+            InstallFailed(ex.Message);
         }
+    }
+
+    /// <summary>Takes back whatever was patched before the failure and stops further attempts.</summary>
+    private static void InstallFailed(string reason)
+    {
+        _installFailed = true;
+        ErrorMessage = reason;
+        Console.WriteLine(LogPrefix + $"failed to install: {reason}");
+
+        try
+        {
+            _harmony?.UnpatchAll(HarmonyId);
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine(LogPrefix + $"could not remove the partial hook: {ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// Called as a recording starts: forgets captures still waiting to be read, which carry
+    /// timestamps from the previous recording.
+    /// </summary>
+    public static void DiscardPendingCaptures()
+    {
+        _framesRecorded = 0;
+        _nextCaptureTime = 0;
     }
 
     public static void Uninstall()
@@ -262,9 +302,19 @@ public static class GameCaptureHook
         try
         {
             _harmony?.UnpatchAll(HarmonyId);
+
+            // Frames still on the GPU may be writing into the buffers about to be freed
+            if (_stagingBuffers.Length > 0 || _retired.Count > 0)
+            {
+                Program.GetRenderer().Device.WaitIdle();
+            }
+
             DisposeStagingBuffers();
         }
-        catch { }
+        catch (Exception ex)
+        {
+            Console.WriteLine(LogPrefix + $"error while uninstalling: {ex.Message}");
+        }
 
         _installed = false;
         Console.WriteLine(LogPrefix + "uninstalled capture hook");
@@ -279,6 +329,7 @@ public static class GameCaptureHook
             {
                 // 28 = ColorAttachment | Storage | Sampled
                 // 29 = TransferSrc | ColorAttachment | Storage | Sampled
+                _usageFlagsPatched++;
                 yield return new CodeInstruction(OpCodes.Ldc_I4_S, (sbyte)29);
             }
             else
@@ -298,11 +349,11 @@ public static class GameCaptureHook
         matcher.ThrowIfInvalid("could not find ImGuiBackendVulkanImpl.RenderDrawData call in Program.RenderGame");
 
         matcher.MatchStartBackwards(
-            CodeMatch.Calls(() => default(CommandBuffer).BeginRenderPass(default, default)));
-        matcher.ThrowIfInvalid("could not find CommandBuffer.BeginRenderPass call in Program.RenderGame");
+            CodeMatch.Calls(() => default(CommandBuffer).BeginRendering(default)));
+        matcher.ThrowIfInvalid("could not find CommandBuffer.BeginRendering call in Program.RenderGame");
 
         matcher.RemoveInstruction();
-        matcher.InsertAndAdvance(CodeInstruction.Call(() => ImGuiPreRenderHook(default, default, default)));
+        matcher.InsertAndAdvance(CodeInstruction.Call(() => ImGuiPreRenderHook(default, default)));
 
         return matcher.Instructions();
     }
@@ -329,7 +380,7 @@ public static class GameCaptureHook
     }
 
     private static unsafe void ImGuiPreRenderHook(
-        CommandBuffer commandBuffer, in VkRenderPassBeginInfo beginInfo, VkSubpassContents contents)
+        CommandBuffer commandBuffer, in VkRenderingInfo renderingInfo)
     {
         try
         {
@@ -338,6 +389,8 @@ public static class GameCaptureHook
             {
                 ReleaseRetired(force: false, renderer);
             }
+
+            FlightRecorder.Instance.ReleaseRetiredResources(renderer);
 
             if (FlightRecorder.Instance.IsFinalizing)
             {
@@ -361,8 +414,8 @@ public static class GameCaptureHook
             Console.WriteLine(LogPrefix + $"capture error: {ex.Message}");
         }
 
-        // Always proceed with the original ImGui renderpass
-        commandBuffer.BeginRenderPass(in beginInfo, contents);
+        // Always begin the game's own ImGui rendering
+        commandBuffer.BeginRendering(in renderingInfo);
     }
 
     /// <summary>

@@ -26,9 +26,6 @@ public enum ReadoutKind : byte
 
 public sealed class ReadoutPanel : IOverlayPanel
 {
-    public const float CapsuleSize = 150f;
-    private const float CapsuleGap = 3f;
-    private const float IntroRingStartScale = 0.72f;
     private const float IntroTextStartScale = 0.82f;
     private readonly float[] _smoothed;
     private bool _initialised;
@@ -54,7 +51,7 @@ public sealed class ReadoutPanel : IOverlayPanel
             return default;
         }
 
-        return new float2(n * CapsuleSize + (n - 1) * CapsuleGap, CapsuleSize);
+        return new float2(n * GaugeDial.Size + (n - 1) * Tuning.PanelGap, GaugeDial.Size);
     }
 
     public void Reset() => _initialised = false;
@@ -64,9 +61,9 @@ public sealed class ReadoutPanel : IOverlayPanel
         UpdateSmoothing(in context);
 
         float scale = context.Scale;
-        float capsule = CapsuleSize * scale;
-        float gap = CapsuleGap * scale;
-        float radius = capsule * 0.42f;
+        float capsule = GaugeDial.Size * scale;
+        float gap = Tuning.PanelGap * scale;
+        float radius = GaugeDial.Radius * scale;
 
         Span<char> buffer = stackalloc char[64];
 
@@ -78,34 +75,24 @@ public sealed class ReadoutPanel : IOverlayPanel
 
             IntroPhases intro = context.IntroFor(center.X, capsule);
 
-            float ringRadius =
-                radius * (IntroRingStartScale + (1f - IntroRingStartScale) * intro.Gauges);
-
             float ringOpacity = context.Opacity * intro.Gauges;
             float textOpacity = context.Opacity * intro.Readouts;
 
             ReadoutKind kind = Kinds[i];
 
-            ReadOnlySpan<char> value = Unavailable(kind, context.Snapshot)
-                ? "--".AsSpan()
-                : ValueFor(kind, _smoothed[i], buffer);
+            bool available = float.IsFinite(_smoothed[i]);
+
+            ReadOnlySpan<char> value = available
+                ? ValueFor(kind, _smoothed[i], buffer)
+                : "--".AsSpan();
 
             if (ringOpacity > 0f)
             {
-                Gfx.GaugePlate(context.DrawList, center, ringRadius, ringOpacity);
-
                 float fullScale = FullScaleFor(kind, context.Config);
-                if (fullScale > 0f && intro.ArcSweep > 0f)
-                {
-                    DrawSweep(context.DrawList, center, ringRadius,
-                        intro.ArcSweep, OverlayStyle.ArcTrack, ringOpacity, scale);
 
-                    float level = Math.Clamp(_smoothed[i] / fullScale, 0f, 1f) * intro.ArcSweep;
-                    DrawSweep(context.DrawList, center, ringRadius,
-                        level, OverlayStyle.ArcFill, ringOpacity, scale);
-                }
-
-                Gfx.ReadoutBrackets(context.DrawList, center, ringRadius, ringOpacity, scale);
+                GaugeDial.Disc(context.DrawList, center, scale, ringOpacity, in intro);
+                GaugeDial.Arc(context.DrawList, center, scale, ringOpacity, in intro,
+                    available && fullScale > 0f ? _smoothed[i] / fullScale : null);
             }
 
             if (textOpacity > 0f)
@@ -114,27 +101,10 @@ public sealed class ReadoutPanel : IOverlayPanel
                     context.DrawList, center, radius,
                     LabelFor(kind), value, UnitFor(kind),
                     ColorFor(kind, _smoothed[i], context.Snapshot),
-                    textOpacity, scale,
+                    textOpacity,
                     IntroTextStartScale + (1f - IntroTextStartScale) * intro.Readouts);
             }
         }
-    }
-
-    private static void DrawSweep(
-        ImDrawListPtr drawList, float2 center, float radius,
-        float level, uint color, float opacity, float scale)
-    {
-        if (level <= 0f)
-        {
-            return;
-        }
-
-        const float halfSweep = MathF.PI * 0.75f;
-        float start = -halfSweep;
-        float end = start + halfSweep * 2f * level;
-        float sweepRadius = radius + 3f * scale;
-        float thickness = MathF.Max(1.5f, 2.5f * scale);
-        Gfx.Arc(drawList, center, sweepRadius, start, end, color, thickness, opacity);
     }
 
     private void UpdateSmoothing(in PanelContext context)
@@ -145,11 +115,18 @@ public sealed class ReadoutPanel : IOverlayPanel
         for (int i = 0; i < Kinds.Length; i++)
         {
             float target = RawValue(Kinds[i], context.Snapshot, context.Config);
-            _smoothed[i] += (float)((target - _smoothed[i]) * alpha);
+            _smoothed[i] = Smooth(_smoothed[i], target, alpha);
         }
 
         _initialised = true;
     }
+
+    /// A value can be missing: there is no apoapsis on an escape trajectory and no downrange before
+    /// liftoff. Averaging with "not a number" never recovers, so those pass straight through.
+    public static float Smooth(float current, float target, double alpha)
+        => float.IsFinite(current) && float.IsFinite(target)
+            ? current + (float)((target - current) * alpha)
+            : target;
 
     private static float RawValue(ReadoutKind kind, TelemetrySnapshot s, OverlayConfig config) => kind switch
     {
@@ -162,7 +139,7 @@ public sealed class ReadoutPanel : IOverlayPanel
         ReadoutKind.DynamicPressure => s.DynamicPressure,
         ReadoutKind.Apoapsis        => (float)s.Apoapsis,
         ReadoutKind.Periapsis       => (float)s.Periapsis,
-        ReadoutKind.Downrange       => double.IsNaN(s.Downrange) ? 0f : (float)s.Downrange,
+        ReadoutKind.Downrange       => (float)s.Downrange,
         _                           => 0f,
     };
 
@@ -192,21 +169,22 @@ public sealed class ReadoutPanel : IOverlayPanel
     private static ReadOnlySpan<char> ValueFor(
         ReadoutKind kind, float value, Span<char> buffer) => kind switch
     {
-        ReadoutKind.Speed           => Format.Number(buffer, value * 3.6, "N0"),
-        ReadoutKind.Altitude        => Format.Number(buffer, value / 1000.0, "N1"),
+        ReadoutKind.Speed           => Format.Number(buffer, value * 3.6, "F0"),
+        ReadoutKind.Altitude        => Kilometres(buffer, value),
         ReadoutKind.GForce          => Format.Number(buffer, value, "N1"),
-        ReadoutKind.VerticalSpeed   => Format.Number(buffer, value, "N0"),
+        ReadoutKind.VerticalSpeed   => Format.Number(buffer, value, "F0"),
         ReadoutKind.Thrust          => Format.Force(buffer, value),
         ReadoutKind.ThrustToWeight  => Format.Number(buffer, value, "N2"),
         ReadoutKind.DynamicPressure => Format.Pressure(buffer, value),
         ReadoutKind.Apoapsis        => Format.Distance(buffer, value),
         ReadoutKind.Periapsis       => Format.Distance(buffer, value),
-        ReadoutKind.Downrange       => Format.Number(buffer, value / 1000.0, "N1"),
+        ReadoutKind.Downrange       => Kilometres(buffer, value),
         _                           => "--".AsSpan(),
     };
 
-    private static bool Unavailable(ReadoutKind kind, TelemetrySnapshot snapshot)
-        => kind == ReadoutKind.Downrange && double.IsNaN(snapshot.Downrange);
+    // Three figures: 59.6, then 115. Switches where one decimal would round up to 100.0.
+    private static ReadOnlySpan<char> Kilometres(Span<char> buffer, float metres)
+        => Format.Number(buffer, metres / 1000.0, Math.Abs(metres) >= 99_950f ? "F0" : "F1");
 
     public static ReadOnlySpan<char> UnitFor(ReadoutKind kind) => kind switch
     {

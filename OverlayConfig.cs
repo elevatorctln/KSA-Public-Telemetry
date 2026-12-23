@@ -72,7 +72,7 @@ public sealed class OverlayConfig
     public float Opacity = 1f;
     public float SmoothingSeconds = 0.12f;
     public float FreezeAtToleranceFraction = 0.95f;
-    public float TimelineWindowSeconds = 240f;
+    public float TimelineWindowSeconds = 800f;
 
     // readout slots
     public ReadoutKind[] LeftSlots = [ReadoutKind.Speed, ReadoutKind.Altitude];

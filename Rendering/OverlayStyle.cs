@@ -26,28 +26,29 @@ public static class OverlayStyle
     public static uint TimelineFuture = Defaults.TimelineFuture;
     public static uint Caution = Defaults.Caution;
     public static uint Critical = Defaults.Critical;
+    // Packed the way ImGui reads them, 0xAABBGGRR, so the red byte comes last.
     public static class Defaults
     {
-        public const uint PanelBackground = 0x99080A0Cu;
+        public const uint PanelBackground = 0x990A0A0Au;
         public const uint Hairline        = 0x59FFFFFFu;
         public const uint TextPrimary = 0xFFFFFFFFu;
-        public const uint TextMuted   = 0xFFB9C4CCu;
-        public const uint TextDim     = 0xFF7A868Fu;
-        public const uint TextShadow  = 0x8C000000u;
+        public const uint TextMuted   = 0xFFA8A8A6u;
+        public const uint TextDim     = 0xFF808080u;
+        public const uint TextShadow  = 0x00000000u; // off; the backdrop carries the contrast
         public const uint EngineNominal   = 0xFFFFFFFFu; // white, opaque - running
         public const uint EngineThrottled = 0xFFFFFFFFu; // white, opaque - running
-        public const uint EngineArmed     = 0xE64F4A46; // dark grey, partially transparent - off
-        public const uint EngineStarved   = 0xE64F4A46; // dark grey, partially transparent - off
-        public const uint EngineInactive  = 0xE64F4A46; // dark grey, partially transparent - off
+        public const uint EngineArmed     = 0xE6565656; // dark grey, partially transparent - off
+        public const uint EngineStarved   = 0xE6565656; // dark grey, partially transparent - off
+        public const uint EngineInactive  = 0xE6565656; // dark grey, partially transparent - off
         public const uint ArcFill  = 0xFFFFFFFFu;
         public const uint ArcTrack = 0x4DFFFFFFu;
-        public const uint ShelfBottom = 0xB0000000u;
+        public const uint ShelfBottom = 0xF0000000u;
         public const uint ShelfTop    = 0x00000000u;
         public const uint ShelfBox    = 0x66000000u;
-        public const uint GaugePlate = 0x66101418u;
-        public const uint GaugeRim   = 0x73FFFFFFu;
+        public const uint GaugePlate = 0xA6080808u; // middle of the disc; it thins towards the rim
+        public const uint GaugeRim   = 0x2EFFFFFFu;
         public const uint TimelinePast   = 0xE6FFFFFFu;
-        public const uint TimelineFuture = 0x59FFFFFFu;
+        public const uint TimelineFuture = 0x45FFFFFFu;
         public const uint Caution = 0xFF5CC8FFu;
         public const uint Critical = 0xFF4A4AF5u;
     }

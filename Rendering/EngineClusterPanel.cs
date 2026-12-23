@@ -6,8 +6,10 @@ namespace KSATelemetryOverlay.Rendering;
 
 public sealed class EngineClusterPanel : IOverlayPanel
 {
-    private const float PreferredSize = ReadoutPanel.CapsuleSize;
-    private const float ArcHalfSweep = MathF.PI * 0.75f;
+    // Thin circle around the dots, and the second one a single engine gets for its nozzle.
+    private const float RimRadius = 68.7f;
+    private const float NozzleRingFraction = 0.74f;
+
     private float _propellant;
     private bool _initialised;
     private struct DotState
@@ -25,6 +27,7 @@ public sealed class EngineClusterPanel : IOverlayPanel
     private enum SwapPhase : byte { Idle, Out, In }
     private SwapPhase _swap = SwapPhase.Idle;
     private float _swapT = 1f;
+    private float _glow;
     private string _lastVehicleId = string.Empty;
 
     private sealed class DotSet
@@ -32,11 +35,11 @@ public sealed class EngineClusterPanel : IOverlayPanel
         public readonly List<float2> Offsets = [];
         public readonly List<float> SizeFactors = [];
         public readonly List<uint> Colors = [];
-        public readonly List<bool> Burning = [];
 
         public float Normalised;
         public float MaxSizeFactor;
         public float[] RingStarts = [];
+        public float Glow;
 
         public int Count => Offsets.Count;
 
@@ -45,7 +48,6 @@ public sealed class EngineClusterPanel : IOverlayPanel
             Offsets.Clear();
             SizeFactors.Clear();
             Colors.Clear();
-            Burning.Clear();
         }
 
         public void CopyFrom(DotSet other)
@@ -54,10 +56,10 @@ public sealed class EngineClusterPanel : IOverlayPanel
             Offsets.AddRange(other.Offsets);
             SizeFactors.AddRange(other.SizeFactors);
             Colors.AddRange(other.Colors);
-            Burning.AddRange(other.Burning);
             Normalised = other.Normalised;
             MaxSizeFactor = other.MaxSizeFactor;
             RingStarts = other.RingStarts;
+            Glow = other.Glow;
         }
     }
 
@@ -71,7 +73,7 @@ public sealed class EngineClusterPanel : IOverlayPanel
     public bool IsVisible(in PanelContext context)
         => context.Config.ShowEngineDiagram && context.Snapshot.HasVehicle;
 
-    public float2 Measure(in PanelContext context) => new(PreferredSize, PreferredSize);
+    public float2 Measure(in PanelContext context) => new(GaugeDial.Size, GaugeDial.Size);
 
     public void Reset()
     {
@@ -82,6 +84,7 @@ public sealed class EngineClusterPanel : IOverlayPanel
         _outgoing.Clear();
         _swap = SwapPhase.Idle;
         _swapT = 1f;
+        _glow = 0f;
         _lastVehicleId = string.Empty;
     }
 
@@ -99,22 +102,16 @@ public sealed class EngineClusterPanel : IOverlayPanel
         IntroPhases intro = context.IntroFor(center.X, size.X);
         float gaugeOpacity = context.Opacity * intro.Gauges;
         float dotOpacity = context.Opacity * intro.Readouts;
-        float outerRadius = MathF.Min(size.X, size.Y) * 0.5f;
-        float arcRadius = outerRadius - 3f * scale;
-        float arcThickness = MathF.Max(2f, 3f * scale);
+        float diagramRadius = RimRadius * scale * GaugeDial.IntroScale(in intro);
 
-        bool showArc = context.Config.ShowPropellants;
-        float diagramRadius = showArc
-            ? arcRadius - arcThickness - 6f * scale
-            : outerRadius - 3f * scale;
-        float plateRadius = diagramRadius + 4f * scale;
-        Gfx.GaugePlate(drawList, center, plateRadius, gaugeOpacity, rim: true, scale, intro.Rim);
+        GaugeDial.Disc(drawList, center, scale, gaugeOpacity, in intro);
 
-        if (showArc)
+        if (context.Config.ShowPropellants)
         {
-            DrawPropellantArc(
-                drawList, center, arcRadius, arcThickness, gaugeOpacity, intro.ArcSweep);
+            GaugeDial.Arc(drawList, center, scale, gaugeOpacity, in intro, _propellant);
         }
+
+        DrawRim(drawList, center, diagramRadius, scale, gaugeOpacity, intro.Rim);
 
         DrawEngines(
             drawList, center, diagramRadius, dotOpacity, scale, intro.Readouts,
@@ -137,35 +134,11 @@ public sealed class EngineClusterPanel : IOverlayPanel
         _propellant += (float)((target - _propellant) * alpha);
     }
 
-    private void DrawPropellantArc(
-        ImDrawListPtr drawList,
-        float2 center,
-        float radius,
-        float thickness,
-        float opacity,
-        float fillPhase)
-    {
-        float start = -ArcHalfSweep;
-        float end = ArcHalfSweep;
-
-        if (fillPhase <= 0f)
-        {
-            return;
-        }
-
-        Gfx.Arc(drawList, center, radius, start, start + (end - start) * fillPhase,
-            OverlayStyle.ArcTrack, thickness, opacity);
-
-        float level = Math.Clamp(_propellant, 0f, 1f) * fillPhase;
-        if (level <= 0f)
-        {
-            return;
-        }
-
-        float fillEnd = start + (end - start) * level;
-
-        Gfx.Arc(drawList, center, radius, start, fillEnd, OverlayStyle.ArcFill, thickness, opacity);
-    }
+    // Traced clockwise from the top.
+    private static void DrawRim(
+        ImDrawListPtr drawList, float2 center, float radius, float scale, float opacity, float phase)
+        => Gfx.Arc(drawList, center, radius, 0f, MathF.Tau * Math.Clamp(phase, 0f, 1f),
+            OverlayStyle.GaugeRim, MathF.Max(1f, 1.2f * scale), opacity);
 
     private void UpdateDotStates(List<EngineSample> engines, double dt)
     {
@@ -228,6 +201,7 @@ public sealed class EngineClusterPanel : IOverlayPanel
             }
 
             _dots = new DotState[engines.Count];
+            _glow = 0f;
 
             float maxSizeFactor = 0f;
             for (int i = 0; i < engines.Count; i++)
@@ -242,7 +216,30 @@ public sealed class EngineClusterPanel : IOverlayPanel
 
         AdvanceSwap(dt);
         UpdateDotStates(engines, dt);
+        UpdateGlow(dt);
         BuildLiveSet(engines);
+    }
+
+    // A lone engine lights up in two steps: the dot first, then a glow that fills its nozzle ring.
+    private void UpdateGlow(double dt)
+    {
+        if (_dots.Length != 1 || _swap == SwapPhase.Out)
+        {
+            _glow = 0f;
+            return;
+        }
+
+        ref readonly DotState dot = ref _dots[0];
+        bool burning = dot.Shown is EngineStatus.Nominal or EngineStatus.Throttled;
+
+        if (!burning)
+        {
+            _glow = MathF.Max(_glow - (float)dt / MathF.Max(Tuning.GlowOutSeconds, 0.01f), 0f);
+        }
+        else if (dot.Fade >= 1f)
+        {
+            _glow = MathF.Min(_glow + (float)dt / MathF.Max(Tuning.GlowInSeconds, 0.01f), 1f);
+        }
     }
 
     private void AdvanceSwap(double dt)
@@ -272,6 +269,7 @@ public sealed class EngineClusterPanel : IOverlayPanel
     private void BuildLiveSet(List<EngineSample> engines)
     {
         _live.Clear();
+        _live.Glow = _glow;
 
         for (int i = 0; i < engines.Count; i++)
         {
@@ -281,7 +279,6 @@ public sealed class EngineClusterPanel : IOverlayPanel
             _live.Offsets.Add(new float2(engine.DiagramX, engine.DiagramY));
             _live.SizeFactors.Add(SizeFactorOf(engine));
             _live.Colors.Add(CurrentColor(in dot));
-            _live.Burning.Add(dot.Shown is EngineStatus.Nominal or EngineStatus.Throttled);
         }
     }
 
@@ -320,6 +317,16 @@ public sealed class EngineClusterPanel : IOverlayPanel
         if (opacity <= 0f || phase <= 0f)
         {
             return;
+        }
+
+        if (set.Count == 1)
+        {
+            float nozzleRadius = radius * NozzleRingFraction;
+
+            Gfx.SoftDisc(
+                drawList, center, nozzleRadius, set.Colors[0], 0f,
+                opacity * phase * set.Glow * Tuning.GlowStrength);
+            DrawRim(drawList, center, nozzleRadius, scale, opacity, phase);
         }
 
         float margin = Tuning.EnvelopeMargin * scale;
@@ -390,13 +397,6 @@ public sealed class EngineClusterPanel : IOverlayPanel
 
             float dotRadius = (baseDotRadius * set.SizeFactors[i]) * popScale;
 
-            if (set.Burning[i])
-            {
-                // subtle glow around burning engines. prob should make this configurable but I'll do it later.
-                drawList.AddCircleFilled(in pos, dotRadius * 1.1f,
-                    OverlayStyle.WithOpacity(color, alpha * 0.20f));
-            }
-
             drawList.AddCircleFilled(in pos, dotRadius, OverlayStyle.WithOpacity(color, alpha));
         }
     }
@@ -443,10 +443,10 @@ public sealed class EngineClusterPanel : IOverlayPanel
 
         if (minScaledSeparation == float.MaxValue)
         {
-            return MathF.Min(Tuning.SingleEngineRadius, 1f / MathF.Sqrt(count));
+            return MathF.Min(Tuning.MaxDotRadius, 1f / MathF.Sqrt(count));
         }
 
-        return MathF.Min(minScaledSeparation * 0.5f * Tuning.NeighbourFillFraction, Tuning.SingleEngineRadius);
+        return MathF.Min(minScaledSeparation * 0.5f * Tuning.NeighbourFillFraction, Tuning.MaxDotRadius);
     }
 
     private static float[] ComputeRingStarts(List<EngineSample> engines, float dotRadius)

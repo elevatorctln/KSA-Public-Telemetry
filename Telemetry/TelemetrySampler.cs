@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using System.Runtime.InteropServices;
 using Brutal.Numerics;
 using KSA;
@@ -11,6 +12,9 @@ public static class TelemetrySampler
     private const float NominalThrottleThreshold = 0.95f;
     private static string _lastVehicleId = string.Empty;
     private static bool _wreckHold;
+
+    /// The tracked vehicle was destroyed, or came apart and left nothing that can be controlled.
+    public static bool VehicleLost { get; private set; }
     private static readonly SignalState _signal = new();
     private static readonly MissionRegistry _missions = new();
     private static readonly List<double> _burnTimes = new(8);
@@ -29,6 +33,7 @@ public static class TelemetrySampler
         _lastVehicleId = string.Empty;
         _currentClock = null;
         _wreckHold = false;
+        VehicleLost = false;
         _signal.Reset();
         _missions.Clear();
         _overlapGroup.Clear();
@@ -48,10 +53,11 @@ public static class TelemetrySampler
             holdingFrame: snapshot.HasVehicle,
             vehicleUnavailable: unavailable,
             trackedGone: unavailable && TrackedVehicleIsGone(),
-            isControllable: !unavailable && vehicle!.IsControllable,
+            isControllable: !unavailable && vehicle!.HasControlModule,
             wreckHold: _wreckHold);
 
         _wreckHold = decision.WreckHold;
+        VehicleLost = decision.WreckHold;
 
         if (decision.Action == TrackingAction.Clear)
         {
@@ -73,8 +79,11 @@ public static class TelemetrySampler
 
         bool failureImminent = ToleranceFraction(vehicle) >= config.FreezeAtToleranceFraction;
 
-        if (!_signal.ShouldSample(vehicle.Id, vehicle.IsControllable, failureImminent, dt))
+        // HasControlModule, not IsControllable: the latter also goes false when the
+        // game's own comms link drops, which is not a loss of the vehicle.
+        if (!_signal.ShouldSample(vehicle.Id, vehicle.HasControlModule, failureImminent, dt))
         {
+            VehicleLost = !vehicle.HasControlModule;
             snapshot.Signal = _signal.Status;
             snapshot.IsFrozen = true;
             return;
@@ -86,7 +95,7 @@ public static class TelemetrySampler
         snapshot.VehicleName = vehicle.Id;
         snapshot.OnRails = vehicle.Situation.IsOnRails();
         snapshot.HasSurfaceContact = vehicle.Situation.HasAnyContact();
-        snapshot.IsControllable = vehicle.IsControllable;
+        snapshot.IsControllable = vehicle.HasControlModule;
         snapshot.Signal = _signal.Status;
         snapshot.IsFrozen = false;
 
@@ -104,7 +113,13 @@ public static class TelemetrySampler
         snapshot.HasLaunched = vehicle.HasLaunched;
         snapshot.LaunchUniverseSeconds = launchTime.Seconds();
 
-        Mission mission = _missions.Resolve(launchTime.Nanoseconds, now);
+        Mission mission = _missions.Resolve(
+            launchTime.Nanoseconds, vehicle.Id, now, snapshot.HasLaunched, snapshot.HasSurfaceContact);
+
+        if (_missions.RevertedThisFrame)
+        {
+            snapshot.MaxDynamicPressure = snapshot.DynamicPressure;
+        }
 
         mission.Clock.Update(
             now,
@@ -116,11 +131,10 @@ public static class TelemetrySampler
 
         if (mission.Clock.LiftoffThisFrame)
         {
-            _missions.RecordLiftoff(
-                mission.Key, mission.Clock.LiftoffUniverseSeconds, OriginOf(vehicle));
+            _missions.RecordLiftoff(mission, OriginOf(vehicle));
         }
 
-        snapshot.Downrange = DownrangeFrom(vehicle, mission.Key);
+        snapshot.Downrange = DownrangeFrom(vehicle, mission.Origin);
 
         snapshot.MissionElapsedSeconds = mission.Clock.ElapsedSeconds;
         snapshot.HasLiftoff = mission.Clock.HasLiftoff;
@@ -204,9 +218,9 @@ public static class TelemetrySampler
 
         return new LaunchOrigin(body, positionCcf.X, positionCcf.Y, positionCcf.Z);
     }
-    private static double DownrangeFrom(Vehicle vehicle, Int128 launchKey)
+    private static double DownrangeFrom(Vehicle vehicle, LaunchOrigin? launchOrigin)
     {
-        if (!_missions.TryGetOrigin(launchKey, out LaunchOrigin origin))
+        if (launchOrigin is not { } origin)
         {
             return double.NaN;
         }
@@ -430,6 +444,12 @@ public static class TelemetrySampler
             return;
         }
 
+        if (!ModuleStateful<Rocket, RocketState, EmptyStruct, EmptyStruct>
+                .TryGetFrom(parts.States, out var rocketStates))
+        {
+            return;
+        }
+
         int activeSequence = EffectiveSequence(parts, controllerStates);
         snapshot.PartCount = parts.Count;
 
@@ -452,25 +472,31 @@ public static class TelemetrySampler
             }
 
             float largestExit = 0f;
-            for (int c = 0; c < controller.Cores.Length; c++)
+            for (int r = 0; r < controller.Rockets.Length; r++)
             {
-                largestExit = MathF.Max(largestExit, GetMaxExitRadius(controller.Cores[c]));
+                if (TryGetThrustChamber(controller.Rockets[r], out RocketCore? chamber))
+                {
+                    largestExit = MathF.Max(largestExit, GetMaxExitRadius(chamber));
+                }
             }
             float mainEngineThreshold = largestExit * MainNozzleRadiusFraction;
             float controllerThrottle = 0f;
 
-            var coreEnumerator = parts.RocketCores
-                .GetModulesAndStates(controller.Cores.AsSpan())
-                .GetEnumerator();
-
-            while (coreEnumerator.MoveNext())
+            for (int r = 0; r < controller.Rockets.Length; r++)
             {
-                var core = coreEnumerator.Current;
-                ref readonly RocketCoreState coreState = ref core.State;
+                Rocket rocket = controller.Rockets[r];
+                ref readonly RocketState rocketState = ref rocketStates.GetState(rocket);
 
-                controllerThrottle = MathF.Max(controllerThrottle, coreState.Throttle);
+                controllerThrottle = MathF.Max(controllerThrottle, rocketState.Throttle);
 
-                float exitRadius = GetMaxExitRadius(core.Module);
+                if (!TryGetThrustChamber(rocket, out RocketCore? core))
+                {
+                    continue;
+                }
+
+                ref readonly RocketCoreState coreState = ref parts.RocketCores.GetState(core);
+
+                float exitRadius = GetMaxExitRadius(core);
                 if (largestExit > 0f && exitRadius < mainEngineThreshold)
                 {
                     continue;
@@ -479,14 +505,14 @@ public static class TelemetrySampler
                 EngineSample sample = default;
                 sample.ExitRadius = exitRadius;
                 sample.Sequence = controller.Sequence;
-                sample.Throttle = coreState.Throttle;
+                sample.Throttle = rocketState.Throttle;
                 sample.ChamberPressure = coreState.Conditions.Core.Pressure;
                 sample.ChamberTemperature = coreState.Conditions.Core.Temperature;
                 sample.MassFlowRate = coreState.MassFlowRate;
-                sample.ThrustTimeRemaining = coreState.GetActualThrustTime();
-                sample.Status = ClassifyEngine(controllerActive, in coreState);
+                sample.ThrustTimeRemaining = rocketState.GetActualThrustTime();
+                sample.Status = ClassifyEngine(controllerActive, in rocketState);
 
-                GetNozzleCentroid(core.Module, out float x, out float y);
+                GetNozzleCentroid(core, out float x, out float y);
                 sample.DiagramX = x;
                 sample.DiagramY = y;
 
@@ -512,7 +538,7 @@ public static class TelemetrySampler
         NormaliseDiagram(snapshot);
     }
 
-    private static EngineStatus ClassifyEngine(bool controllerActive, ref readonly RocketCoreState state)
+    private static EngineStatus ClassifyEngine(bool controllerActive, ref readonly RocketState state)
     {
         if (!controllerActive)
         {
@@ -557,9 +583,21 @@ public static class TelemetrySampler
     }
 
     private const float MainNozzleRadiusFraction = 0.4f;
+
+    /// <summary>
+    /// A rocket lists its thrust chamber first. Gas-generator rockets add the generator as a second
+    /// core, whose turbine exhaust is not an engine of its own and must not get a dot on the diagram.
+    /// </summary>
+    private static bool TryGetThrustChamber(Rocket rocket, [NotNullWhen(true)] out RocketCore? chamber)
+    {
+        ReadOnlySpan<RocketCore> cores = rocket.Cores;
+        chamber = cores.Length > 0 ? cores[0] : null;
+        return chamber is not null;
+    }
+
     private static float GetMaxExitRadius(RocketCore core)
     {
-        RocketNozzle[]? nozzles = core.Rocket?.Nozzles;
+        RocketNozzle[]? nozzles = core.Nozzles;
         if (nozzles is null)
         {
             return 0f;
@@ -578,7 +616,7 @@ public static class TelemetrySampler
         x = 0f;
         y = 0f;
 
-        RocketNozzle[]? nozzles = core.Rocket?.Nozzles;
+        RocketNozzle[]? nozzles = core.Nozzles;
         if (nozzles is null || nozzles.Length == 0)
         {
             return;
@@ -971,50 +1009,36 @@ public static class TelemetrySampler
         }
     }
 
-    /// Sums propellant mass and capacity across every tank on the vehicle, no need to differentiate.
+    private static readonly PropellantTally _propellant = new();
+
+    /// Sums the propellant the vehicle's engines can draw. Tanks that only feed RCS thrusters are left
+    /// out, as are ones no engine is plumbed to.
     private static void SamplePropellants(Vehicle vehicle, TelemetrySnapshot snapshot)
     {
         PartTree parts = vehicle.Parts;
-        if (parts?.Tanks is null || parts.Moles is null)
+        if (parts?.Moles is null)
         {
             return;
         }
 
-        ReadOnlySpan<MoleState> moleStates = parts.Moles.States;
-        Span<Tank> tanks = parts.Tanks.Modules;
+        ReadOnlySpan<MoleState> stores = parts.Moles.States;
+        _propellant.Begin(stores.Length);
 
-        float aggregateMass = 0f;
-        float aggregateCapacity = 0f;
-
-        for (int t = 0; t < tanks.Length; t++)
+        foreach (EngineController controller in parts.Modules.Get<EngineController>())
         {
-            List<Mole> moles = tanks[t].Moles;
-
-            for (int m = 0; m < moles.Count; m++)
+            foreach (Rocket rocket in controller.Rockets)
             {
-                Mole mole = moles[m];
-                int idx = mole.StatesIdx;
-                if (idx < 0 || idx >= moleStates.Length)
+                foreach (RocketCore core in rocket.Cores)
                 {
-                    continue;
+                    if (core is PlumbedCore { ResourceManager: { } feed } plumbed)
+                    {
+                        _propellant.Add(feed.ConsumptionOrder, plumbed.Mix, stores);
+                    }
                 }
-
-                float capacity = mole.GetStoredMass(mole.ContainerVolume);
-
-                if (capacity <= 0f)
-                {
-                    continue;
-                }
-
-                aggregateMass += moleStates[idx].Mass;
-                aggregateCapacity += capacity;
             }
         }
 
-        snapshot.PropellantCapacity = aggregateCapacity;
-        snapshot.PropellantFraction = aggregateCapacity > 0f
-            ? Math.Clamp(aggregateMass / aggregateCapacity, 0f, 1f)
-            : 0f;
+        snapshot.PropellantCapacity = _propellant.Capacity;
+        snapshot.PropellantFraction = _propellant.Fraction;
     }
-
 }

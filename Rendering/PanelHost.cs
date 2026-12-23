@@ -52,6 +52,33 @@ public sealed class PanelHost
         return total;
     }
 
+    /// Shrinks a row of gauges that would otherwise run into the clock.
+    public PanelContext FitGroup(in PanelContext context, PanelAnchor anchor)
+    {
+        float width = MeasureGroupWidth(in context, anchor);
+        if (width <= 0f)
+        {
+            return context;
+        }
+
+        float needed = Tuning.GaugeEdgeMarginX * context.Scale + width;
+        float available = context.ViewportSize.X * 0.5f - Tuning.CentreClearance * context.Scale;
+
+        return needed > available
+            ? context.WithFit(Math.Clamp(available / needed, 0.3f, 1f))
+            : context;
+    }
+
+    private float CentreRoom(in PanelContext fitted, PanelAnchor anchor)
+    {
+        float middle = fitted.ViewportSize.X * 0.5f;
+        float width = MeasureGroupWidth(in fitted, anchor);
+
+        return width <= 0f
+            ? middle
+            : middle - width - (Tuning.GaugeEdgeMarginX - Tuning.TimelineOverlap) * fitted.Scale;
+    }
+
     public void ResetAll()
     {
         for (int i = 0; i < _slots.Count; i++)
@@ -65,22 +92,36 @@ public sealed class PanelHost
         _stackOffsets.Clear();
         _rowOffsets.Clear();
 
-        float scale = context.Scale;
-        float marginX = Tuning.PanelEdgeMarginX * scale;
-        float marginY = Tuning.PanelEdgeMarginY * scale;
-        float gap = Tuning.PanelGap * scale;
+        PanelContext left = FitGroup(in context, PanelAnchor.BottomLeft);
+        PanelContext right = FitGroup(in context, PanelAnchor.BottomRight);
+        PanelContext centre = context.WithCentreRoom(new float2(
+            CentreRoom(in left, PanelAnchor.BottomLeft), CentreRoom(in right, PanelAnchor.BottomRight)));
 
         for (int i = 0; i < _slots.Count; i++)
         {
             PanelSlot slot = _slots[i];
             IOverlayPanel panel = slot.Panel;
 
-            if (!panel.IsVisible(in context))
+            PanelContext fitted = !slot.StackHorizontally ? centre
+                : slot.Anchor == PanelAnchor.BottomLeft ? left
+                : slot.Anchor == PanelAnchor.BottomRight ? right
+                : centre;
+
+            if (!panel.IsVisible(in fitted))
             {
                 continue;
             }
 
-            float2 size = panel.Measure(in context) * scale;
+            float scale = fitted.Scale;
+            float marginX = (slot.StackHorizontally ? Tuning.GaugeEdgeMarginX : Tuning.PanelEdgeMarginX) * scale;
+            float marginY = Tuning.PanelEdgeMarginY * context.Scale;
+            float gap = Tuning.PanelGap * scale;
+
+            float2 natural = panel.Measure(in fitted);
+            float2 size = natural * scale;
+
+            // Keeps a shrunken row on the same centre line as the clock.
+            marginY += natural.Y * (context.Scale - scale) * 0.5f;
             if (size.X <= 0f || size.Y <= 0f)
             {
                 continue;
@@ -92,7 +133,7 @@ public sealed class PanelHost
             float2 origin = ResolveOrigin(
                 slot, size, viewportPos, viewportSize, marginX, marginY, scale, stacked, row);
 
-            panel.Draw(in context, origin, size);
+            panel.Draw(in fitted, origin, size);
 
             if (slot.StackHorizontally)
             {

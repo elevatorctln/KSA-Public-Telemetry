@@ -8,9 +8,9 @@
 		<Nullable>enable</Nullable>
 		<LangVersion>latest</LangVersion>
 		<AllowUnsafeBlocks>true</AllowUnsafeBlocks>
-		<Version>1.1.0</Version>
+		<Version>1.3.0</Version>
 		<CopyLocalLockFileAssemblies>false</CopyLocalLockFileAssemblies>
-		<DefaultItemExcludes>$(DefaultItemExcludes);BrowserServerModule\**</DefaultItemExcludes>
+		<DefaultItemExcludes>$(DefaultItemExcludes);BrowserServerModule\**;Tests\**</DefaultItemExcludes>
 	</PropertyGroup>
 
 	<ItemGroup>
@@ -20,6 +20,9 @@
 		<!-- Overlay fonts are loaded at runtime from beside the DLL. OFL.txt ships
 		     with them: the SIL Open Font License requires the licence to travel with
 		     the font, and the mod rules require bundled work to carry its licence. -->
+		<None Include="rajdhani\**\*.ttf;rajdhani\OFL.txt" Link="rajdhani\%(Filename)%(Extension)">
+			<CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+		</None>
 		<None Include="montserrat\**\*.ttf;montserrat\OFL.txt" Link="montserrat\%(Filename)%(Extension)">
 			<CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
 		</None>
@@ -27,6 +30,10 @@
 		<None Update="LICENSE.TXT">
 			<CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
 		</None>
+	</ItemGroup>
+
+	<ItemGroup>
+		<InternalsVisibleTo Include="KSATelemetryOverlay.Tests" />
 	</ItemGroup>
 
 	<PropertyGroup>

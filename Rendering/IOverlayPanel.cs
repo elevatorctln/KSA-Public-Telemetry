@@ -21,7 +21,9 @@ public readonly struct PanelContext(
     IntroPhases intro,
     float2 viewportPos,
     float2 viewportSize,
-    IntroAnimator? animator = null)
+    IntroAnimator? animator = null,
+    float fit = 1f,
+    float2? centreRoom = null)
 {
     public readonly ImDrawListPtr DrawList = drawList;
     public readonly TelemetrySnapshot Snapshot = snapshot;
@@ -31,7 +33,16 @@ public readonly struct PanelContext(
     public readonly float2 ViewportPos = viewportPos;
     public readonly float2 ViewportSize = viewportSize;
     private readonly IntroAnimator? _animator = animator;
-    public float Scale => Config.Scale;
+    private readonly float _fit = fit;
+    public float Scale => Config.Scale * _fit;
+    public PanelContext WithFit(float fit)
+        => new(DrawList, Snapshot, Config, DeltaTime, Intro, ViewportPos, ViewportSize, _animator, fit, CentreRoom);
+
+    /// Free pixels to the left and right of the middle, before the gauges start.
+    public readonly float2 CentreRoom = centreRoom ?? new float2(viewportSize.X, viewportSize.X) * 0.5f;
+    public PanelContext WithCentreRoom(float2 room)
+        => new(DrawList, Snapshot, Config, DeltaTime, Intro, ViewportPos, ViewportSize, _animator, _fit, room);
+
     public float Opacity => Config.Opacity;
     public float BackdropOpacity => Opacity * Intro.Backdrop;
     public float GaugeOpacity => Opacity * Intro.Gauges;
