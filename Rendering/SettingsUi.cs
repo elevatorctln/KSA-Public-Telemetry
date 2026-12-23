@@ -15,7 +15,12 @@ public static class SettingsUi
     private static bool _windowOpen;
     private enum KeySlot : byte { None, Toggle, Settings, Countdown, Record }
     private static KeySlot _capturing;
-    public static bool IsCapturingKey => _capturing != KeySlot.None;
+    private static int _captureFrame = -10;
+
+    /// True while a key binding waits for its key, and just after, so the key that sets a binding
+    /// doesn't also trigger it. Goes by when the prompt was last drawn: closing the settings window
+    /// in the middle must not leave every hotkey switched off.
+    public static bool IsCapturingKey => ImGui.GetFrameCount() - _captureFrame <= 1;
 
     private static readonly ImGuiKey[] _modifierKeys =
     [
@@ -54,6 +59,11 @@ public static class SettingsUi
 
     public static void DrawWindow()
     {
+        if (!IsCapturingKey)
+        {
+            _capturing = KeySlot.None;
+        }
+
         if (_config is null || !_windowOpen)
         {
             return;
@@ -105,7 +115,7 @@ public static class SettingsUi
 
         ImGui.Separator();
 
-        if (ImGui.CollapsingHeader("Elements"u8))
+        if (BeginSection("Elements"u8))
         {
             changed |= ImGui.Checkbox("Readouts"u8, ref config.ShowTelemetryBar);
             changed |= ImGui.Checkbox("Engine diagram"u8, ref config.ShowEngineDiagram);
@@ -117,9 +127,10 @@ public static class SettingsUi
             changed |= ImGui.Checkbox("Timeline"u8, ref config.ShowTimeline);
             changed |= ImGui.Checkbox("Event Notifications"u8, ref config.ShowNotifications);
             changed |= ImGui.Checkbox("Backdrop band"u8, ref config.ShowBackdrop);
+            ImGui.PopID();
         }
 
-        if (ImGui.CollapsingHeader("Readouts"u8))
+        if (BeginSection("Readouts"u8))
         {
             changed |= DrawSlotEditor("Left"u8, "left", ref config.LeftSlots, config);
             changed |= DrawSlotEditor("Right"u8, "right", ref config.RightSlots, config);
@@ -136,9 +147,10 @@ public static class SettingsUi
             ImGui.SetNextItemWidth(160f);
             changed |= ImGui.SliderFloat("G-force"u8, ref config.GForceArcFullScale,
                 OverlayConfig.MinGForceArc, OverlayConfig.MaxGForceArc, "%.1f g"u8);
+            ImGui.PopID();
         }
 
-        if (ImGui.CollapsingHeader("Events"u8))
+        if (BeginSection("Events"u8))
         {
             ImGui.TextDisabled("Announce as a callout"u8);
             changed |= DrawNotificationToggles(config);
@@ -147,9 +159,10 @@ public static class SettingsUi
             ImGui.SetNextItemWidth(160f);
             changed |= ImGui.SliderFloat("Timeline window"u8, ref config.TimelineWindowSeconds,
                 OverlayConfig.MinTimelineWindow, OverlayConfig.MaxTimelineWindow, "%.0f s"u8);
+            ImGui.PopID();
         }
 
-        if (ImGui.CollapsingHeader("Appearance"u8))
+        if (BeginSection("Appearance"u8))
         {
             ImGui.SetNextItemWidth(160f);
             changed |= ImGui.SliderFloat("Scale"u8, ref config.Scale,
@@ -178,9 +191,10 @@ public static class SettingsUi
 
             ImGui.SeparatorText("Colours"u8);
             changed |= DrawColorEditors();
+            ImGui.PopID();
         }
 
-        if (ImGui.CollapsingHeader("Behaviour"u8))
+        if (BeginSection("Behaviour"u8))
         {
             changed |= DrawKeyBinding("Toggle overlay"u8, ref config.ToggleKey, KeySlot.Toggle);
             changed |= DrawKeyBinding("Open settings"u8, ref config.SettingsKey, KeySlot.Settings);
@@ -194,24 +208,28 @@ public static class SettingsUi
             ImGui.TextDisabled("Freezes once g-load or dynamic pressure reaches this much of"u8);
             ImGui.TextDisabled("what the vehicle can take, so the last values are from before"u8);
             ImGui.TextDisabled("it came apart. 1.00 waits for the breakup itself."u8);
+            ImGui.PopID();
         }
 
-        if (ImGui.CollapsingHeader("Windows"u8))
+        if (BeginSection("Windows"u8))
         {
             DrawWindowToggles();
+            ImGui.PopID();
         }
 
-        if (ImGui.CollapsingHeader("Flight Recorder"u8))
+        if (BeginSection("Flight Recorder"u8))
         {
             changed |= DrawFlightRecorderSettings(config);
+            ImGui.PopID();
         }
 
-        if (TelemetryOverlayApi.HasObsModule && ImGui.CollapsingHeader("OBS / Webcast"u8))
+        if (TelemetryOverlayApi.HasObsModule && BeginSection("OBS / Webcast"u8))
         {
             changed |= TelemetryOverlayApi.DrawObsSettings(config);
+            ImGui.PopID();
         }
 
-        if (ImGui.CollapsingHeader("Advanced"u8))
+        if (BeginSection("Advanced"u8))
         {
             bool tuning = TuningUi.IsOpen;
             if (ImGui.Checkbox("Visual tuning window"u8, ref tuning))
@@ -225,12 +243,26 @@ public static class SettingsUi
             }
 
             ImGui.TextDisabled(ConfigStore.FilePath);
+            ImGui.PopID();
         }
 
         if (changed)
         {
             ConfigStore.MarkDirty();
         }
+    }
+
+    /// A collapsible section with its own ID scope: ImGui tells widgets apart by label, and the same
+    /// name can appear in several sections. When it returns true, end the section with PopID.
+    private static bool BeginSection(ImString label)
+    {
+        if (!ImGui.CollapsingHeader(label))
+        {
+            return false;
+        }
+
+        ImGui.PushID(label);
+        return true;
     }
 
     private static bool DrawCountdown(OverlayConfig config)
@@ -354,6 +386,7 @@ public static class SettingsUi
 
         if (_capturing == slot)
         {
+            _captureFrame = ImGui.GetFrameCount();
             ImGui.Button("Press a key... (Esc cancels)"u8, new float2(200f, 0f));
 
             if (!ImGui.GetIO().WantTextInput)
@@ -375,6 +408,7 @@ public static class SettingsUi
         else if (ImGui.Button(key.ToString(), new float2(200f, 0f)))
         {
             _capturing = slot;
+            _captureFrame = ImGui.GetFrameCount();
         }
 
         ImGui.SameLine();
@@ -536,6 +570,18 @@ public static class SettingsUi
         if (config.EnableFlightRecorder)
         {
             ImGui.Indent();
+
+            if (GameCaptureHook.ErrorMessage is { } hookError)
+            {
+                ImGui.TextColored(new float4(1f, 0.4f, 0.4f, 1f), "Recording is unavailable with this version of the game:"u8);
+                ImGui.TextDisabled(hookError);
+            }
+
+            if (KSA.GameSettings.UiPixelCulling())
+            {
+                ImGui.TextColored(new float4(0.9f, 0.8f, 0.3f, 1f), "KSA's UI pixel culling is on: the game HUD leaves black boxes in replays."u8);
+                ImGui.TextDisabled("Turn it off in the game's graphics settings before recording."u8);
+            }
 
             // Status and Manual Controls
             if (FlightRecorder.Instance.IsFinalizing || FlightRecorder.Instance.IsSaving)

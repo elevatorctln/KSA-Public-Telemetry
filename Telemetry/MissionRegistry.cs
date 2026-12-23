@@ -8,6 +8,9 @@ public sealed class Mission(Int128 key)
     public readonly Int128 Key = key;
     public readonly MissionClock Clock = new();
     public readonly MissionEventLog Events = new();
+    /// Every vehicle seen flying this mission: the original and the stages that came off it.
+    public readonly HashSet<string> Vehicles = new(StringComparer.Ordinal);
+    public LaunchOrigin? Origin;
     public double LastSeenUniverseSeconds;
     public long LastTouched;
 
@@ -15,6 +18,28 @@ public sealed class Mission(Int128 key)
     {
         Clock.Reset();
         Events.Reset();
+        Origin = null;
+    }
+
+    /// The game names a separated stage after the vehicle it left, plus an underscore and a suffix.
+    public bool IsRelated(string vehicleId)
+    {
+        if (Vehicles.Contains(vehicleId))
+        {
+            return true;
+        }
+
+        foreach (string known in Vehicles)
+        {
+            if (vehicleId.Length > known.Length
+                && vehicleId[known.Length] == '_'
+                && vehicleId.StartsWith(known, StringComparison.Ordinal))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 }
 
@@ -23,7 +48,7 @@ public sealed class MissionRegistry
     private const double RevertToleranceSeconds = 1.0;
     private const int Capacity = 8;
     private const int EpochCapacity = 32;
-    private readonly Dictionary<Int128, Mission> _missions = [];
+    private readonly List<Mission> _missions = [];
     private readonly Dictionary<Int128, double> _epochs = [];
     private readonly Dictionary<Int128, LaunchOrigin> _origins = [];
     private long _clock;
@@ -31,24 +56,44 @@ public sealed class MissionRegistry
 
     public bool EpochsChanged { get; private set; }
 
-    public Mission Resolve(Int128 launchKey, double nowUniverseSeconds)
+    /// True when the last Resolve found that game time had gone back, as after a revert.
+    public bool RevertedThisFrame { get; private set; }
+
+    /// <summary>
+    /// The mission a vehicle belongs to. <paramref name="launchKey"/> is when the game created the
+    /// vehicle, which separated stages inherit, but unrelated vehicles created at the same moment share it.
+    /// </summary>
+    public Mission Resolve(
+        Int128 launchKey, string vehicleId, double nowUniverseSeconds, bool hasLaunched, bool onGround)
     {
-        if (!_missions.TryGetValue(launchKey, out Mission? mission))
+        RevertedThisFrame = false;
+
+        Mission? mission = Find(launchKey, vehicleId, hasLaunched || !onGround);
+
+        if (mission is null)
         {
-            mission = new Mission(launchKey);
-            _missions[launchKey] = mission;
+            mission = new Mission(launchKey) { LastTouched = ++_clock };
+            _missions.Add(mission);
             Evict();
         }
         else if (nowUniverseSeconds < mission.LastSeenUniverseSeconds - RevertToleranceSeconds)
         {
             mission.Reset();
+            RevertedThisFrame = true;
         }
 
-        if (!mission.Clock.HasLiftoff
+        mission.Vehicles.Add(vehicleId);
+
+        // A saved liftoff is only for picking up a flight already under way. On a vehicle that has
+        // not launched, or that was seen on the ground, it belongs to an attempt that was reverted.
+        if (hasLaunched
+            && !mission.Clock.HasLiftoff
+            && !mission.Clock.SawGrounded
             && _epochs.TryGetValue(launchKey, out double epoch)
             && epoch <= nowUniverseSeconds)
         {
             mission.Clock.SeedLiftoff(epoch);
+            mission.Origin = _origins.TryGetValue(launchKey, out LaunchOrigin origin) ? origin : null;
         }
 
         mission.LastSeenUniverseSeconds = nowUniverseSeconds;
@@ -57,11 +102,41 @@ public sealed class MissionRegistry
         return mission;
     }
 
-    public bool TryGetOrigin(Int128 launchKey, out LaunchOrigin origin)
-        => _origins.TryGetValue(launchKey, out origin);
-
-    public void RecordLiftoff(Int128 launchKey, double liftoffUniverseSeconds, LaunchOrigin origin)
+    private Mission? Find(Int128 launchKey, string vehicleId, bool flying)
     {
+        Mission? inFlight = null;
+
+        for (int i = 0; i < _missions.Count; i++)
+        {
+            Mission mission = _missions[i];
+
+            if (mission.Key != launchKey)
+            {
+                continue;
+            }
+
+            if (mission.IsRelated(vehicleId))
+            {
+                return mission;
+            }
+
+            // Not every stage keeps the family name, so one already flying joins the latest flight
+            if (flying && mission.Clock.HasLiftoff
+                && (inFlight is null || mission.LastTouched > inFlight.LastTouched))
+            {
+                inFlight = mission;
+            }
+        }
+
+        return inFlight;
+    }
+
+    public void RecordLiftoff(Mission mission, LaunchOrigin origin)
+    {
+        Int128 launchKey = mission.Key;
+        double liftoffUniverseSeconds = mission.Clock.LiftoffUniverseSeconds;
+        mission.Origin = origin;
+
         if (_epochs.TryGetValue(launchKey, out double known)
             && Math.Abs(known - liftoffUniverseSeconds) < 1e-6)
         {
@@ -167,19 +242,17 @@ public sealed class MissionRegistry
     {
         while (_missions.Count > Capacity)
         {
-            Int128 oldestKey = default;
-            long oldest = long.MaxValue;
+            int oldest = 0;
 
-            foreach (KeyValuePair<Int128, Mission> entry in _missions)
+            for (int i = 1; i < _missions.Count; i++)
             {
-                if (entry.Value.LastTouched < oldest)
+                if (_missions[i].LastTouched < _missions[oldest].LastTouched)
                 {
-                    oldest = entry.Value.LastTouched;
-                    oldestKey = entry.Key;
+                    oldest = i;
                 }
             }
 
-            _missions.Remove(oldestKey);
+            _missions.RemoveAt(oldest);
         }
     }
 }

@@ -80,9 +80,11 @@ public sealed class ReadoutPanel : IOverlayPanel
 
             ReadoutKind kind = Kinds[i];
 
-            ReadOnlySpan<char> value = Unavailable(kind, context.Snapshot)
-                ? "--".AsSpan()
-                : ValueFor(kind, _smoothed[i], buffer);
+            bool available = float.IsFinite(_smoothed[i]);
+
+            ReadOnlySpan<char> value = available
+                ? ValueFor(kind, _smoothed[i], buffer)
+                : "--".AsSpan();
 
             if (ringOpacity > 0f)
             {
@@ -90,7 +92,7 @@ public sealed class ReadoutPanel : IOverlayPanel
 
                 GaugeDial.Disc(context.DrawList, center, scale, ringOpacity, in intro);
                 GaugeDial.Arc(context.DrawList, center, scale, ringOpacity, in intro,
-                    fullScale > 0f ? _smoothed[i] / fullScale : null);
+                    available && fullScale > 0f ? _smoothed[i] / fullScale : null);
             }
 
             if (textOpacity > 0f)
@@ -113,11 +115,18 @@ public sealed class ReadoutPanel : IOverlayPanel
         for (int i = 0; i < Kinds.Length; i++)
         {
             float target = RawValue(Kinds[i], context.Snapshot, context.Config);
-            _smoothed[i] += (float)((target - _smoothed[i]) * alpha);
+            _smoothed[i] = Smooth(_smoothed[i], target, alpha);
         }
 
         _initialised = true;
     }
+
+    /// A value can be missing: there is no apoapsis on an escape trajectory and no downrange before
+    /// liftoff. Averaging with "not a number" never recovers, so those pass straight through.
+    public static float Smooth(float current, float target, double alpha)
+        => float.IsFinite(current) && float.IsFinite(target)
+            ? current + (float)((target - current) * alpha)
+            : target;
 
     private static float RawValue(ReadoutKind kind, TelemetrySnapshot s, OverlayConfig config) => kind switch
     {
@@ -130,7 +139,7 @@ public sealed class ReadoutPanel : IOverlayPanel
         ReadoutKind.DynamicPressure => s.DynamicPressure,
         ReadoutKind.Apoapsis        => (float)s.Apoapsis,
         ReadoutKind.Periapsis       => (float)s.Periapsis,
-        ReadoutKind.Downrange       => double.IsNaN(s.Downrange) ? 0f : (float)s.Downrange,
+        ReadoutKind.Downrange       => (float)s.Downrange,
         _                           => 0f,
     };
 
@@ -176,9 +185,6 @@ public sealed class ReadoutPanel : IOverlayPanel
     // Three figures: 59.6, then 115. Switches where one decimal would round up to 100.0.
     private static ReadOnlySpan<char> Kilometres(Span<char> buffer, float metres)
         => Format.Number(buffer, metres / 1000.0, Math.Abs(metres) >= 99_950f ? "F0" : "F1");
-
-    private static bool Unavailable(ReadoutKind kind, TelemetrySnapshot snapshot)
-        => kind == ReadoutKind.Downrange && double.IsNaN(snapshot.Downrange);
 
     public static ReadOnlySpan<char> UnitFor(ReadoutKind kind) => kind switch
     {

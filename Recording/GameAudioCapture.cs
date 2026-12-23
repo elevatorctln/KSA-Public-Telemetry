@@ -21,8 +21,9 @@ public sealed class GameAudioCapture : IDisposable
     // Circular ring buffer: 4 seconds of stereo 16-bit PCM at 48kHz (384,000 samples = 768 KB)
     private const int RingBufferCapacity = 48000 * 2 * 4;
     private readonly short[] _ringBuffer = new short[RingBufferCapacity];
-    private volatile int _writePos;
-    private volatile int _readPos;
+    // Running totals, not positions: as ints they overflow after a couple of hours of surround sound
+    private long _writePos;
+    private long _readPos;
 
     private readonly AutoResetEvent _writeSignal = new(false);
     private Thread? _writerThread;
@@ -144,10 +145,10 @@ public sealed class GameAudioCapture : IDisposable
             _channels = inChannels;
             int totalFloats = (int)(length * inChannels);
 
-            int write = _writePos;
-            int read = _readPos;
+            long write = _writePos;
+            long read = Volatile.Read(ref _readPos);
             int capacity = RingBufferCapacity;
-            int available = capacity - (write - read);
+            int available = capacity - (int)(write - read);
 
             // Drop whole sample frames only, or every later frame would land on the wrong channel
             int count = Math.Min(totalFloats, Math.Max(0, available));
@@ -164,7 +165,7 @@ public sealed class GameAudioCapture : IDisposable
                 _ringBuffer[(write + i) % capacity] = (short)Math.Clamp(s, -32768, 32767);
             }
 
-            _writePos = write + count;
+            Volatile.Write(ref _writePos, write + count);
             _writeSignal.Set();
         }
 
@@ -301,7 +302,7 @@ public sealed class GameAudioCapture : IDisposable
                 // Write finalized header with exact data size
                 _fileStream.Seek(0, SeekOrigin.Begin);
                 Span<byte> finalHeader = stackalloc byte[44];
-                WriteWavHeader(finalHeader, (uint)totalBytes, _sampleRate, _channels);
+                WriteWavHeader(finalHeader, totalBytes, _sampleRate, _channels);
                 _fileStream.Write(finalHeader);
                 _fileStream.Flush();
                 finalFileSize = _fileStream.Length;
@@ -350,10 +351,10 @@ public sealed class GameAudioCapture : IDisposable
 
         try
         {
-            int write = _writePos;
-            int read = _readPos;
+            long write = Volatile.Read(ref _writePos);
+            long read = _readPos;
             int capacity = RingBufferCapacity;
-            int available = write - read;
+            int available = (int)(write - read);
             if (available <= 0) return;
 
             int chunkSamples = writeBytes.Length / sizeof(short);
@@ -372,8 +373,8 @@ public sealed class GameAudioCapture : IDisposable
                 _totalPcmBytesWritten += byteCount;
 
                 read += toRead;
-                _readPos = read;
-                available = write - read;
+                Volatile.Write(ref _readPos, read);
+                available = (int)(write - read);
             }
         }
         catch (Exception ex)
@@ -382,15 +383,19 @@ public sealed class GameAudioCapture : IDisposable
         }
     }
 
-    public static void WriteWavHeader(Span<byte> buffer, uint dataSize, int sampleRate, int channels)
+    public static void WriteWavHeader(Span<byte> buffer, long dataBytes, int sampleRate, int channels)
     {
+        // The format can't state sizes past 4 GB; the maximum means "until the end of the file"
+        uint dataSize = dataBytes > uint.MaxValue - 36L ? uint.MaxValue : (uint)dataBytes;
+        uint chunkSize = dataSize == uint.MaxValue ? uint.MaxValue : 36 + dataSize;
+
         channels = Math.Clamp(channels, 1, 8);
         sampleRate = Math.Clamp(sampleRate, 8000, 192000);
 
         // 0..3: "RIFF"
         buffer[0] = (byte)'R'; buffer[1] = (byte)'I'; buffer[2] = (byte)'F'; buffer[3] = (byte)'F';
         // 4..7: ChunkSize = 36 + dataSize
-        BinaryPrimitives.WriteUInt32LittleEndian(buffer.Slice(4, 4), 36 + dataSize);
+        BinaryPrimitives.WriteUInt32LittleEndian(buffer.Slice(4, 4), chunkSize);
         // 8..11: "WAVE"
         buffer[8] = (byte)'W'; buffer[9] = (byte)'A'; buffer[10] = (byte)'V'; buffer[11] = (byte)'E';
         // 12..15: "fmt "

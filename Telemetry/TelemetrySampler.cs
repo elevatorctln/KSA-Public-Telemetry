@@ -12,6 +12,9 @@ public static class TelemetrySampler
     private const float NominalThrottleThreshold = 0.95f;
     private static string _lastVehicleId = string.Empty;
     private static bool _wreckHold;
+
+    /// The tracked vehicle was destroyed, or came apart and left nothing that can be controlled.
+    public static bool VehicleLost { get; private set; }
     private static readonly SignalState _signal = new();
     private static readonly MissionRegistry _missions = new();
     private static readonly List<double> _burnTimes = new(8);
@@ -30,6 +33,7 @@ public static class TelemetrySampler
         _lastVehicleId = string.Empty;
         _currentClock = null;
         _wreckHold = false;
+        VehicleLost = false;
         _signal.Reset();
         _missions.Clear();
         _overlapGroup.Clear();
@@ -53,6 +57,7 @@ public static class TelemetrySampler
             wreckHold: _wreckHold);
 
         _wreckHold = decision.WreckHold;
+        VehicleLost = decision.WreckHold;
 
         if (decision.Action == TrackingAction.Clear)
         {
@@ -78,6 +83,7 @@ public static class TelemetrySampler
         // game's own comms link drops, which is not a loss of the vehicle.
         if (!_signal.ShouldSample(vehicle.Id, vehicle.HasControlModule, failureImminent, dt))
         {
+            VehicleLost = !vehicle.HasControlModule;
             snapshot.Signal = _signal.Status;
             snapshot.IsFrozen = true;
             return;
@@ -107,7 +113,13 @@ public static class TelemetrySampler
         snapshot.HasLaunched = vehicle.HasLaunched;
         snapshot.LaunchUniverseSeconds = launchTime.Seconds();
 
-        Mission mission = _missions.Resolve(launchTime.Nanoseconds, now);
+        Mission mission = _missions.Resolve(
+            launchTime.Nanoseconds, vehicle.Id, now, snapshot.HasLaunched, snapshot.HasSurfaceContact);
+
+        if (_missions.RevertedThisFrame)
+        {
+            snapshot.MaxDynamicPressure = snapshot.DynamicPressure;
+        }
 
         mission.Clock.Update(
             now,
@@ -119,11 +131,10 @@ public static class TelemetrySampler
 
         if (mission.Clock.LiftoffThisFrame)
         {
-            _missions.RecordLiftoff(
-                mission.Key, mission.Clock.LiftoffUniverseSeconds, OriginOf(vehicle));
+            _missions.RecordLiftoff(mission, OriginOf(vehicle));
         }
 
-        snapshot.Downrange = DownrangeFrom(vehicle, mission.Key);
+        snapshot.Downrange = DownrangeFrom(vehicle, mission.Origin);
 
         snapshot.MissionElapsedSeconds = mission.Clock.ElapsedSeconds;
         snapshot.HasLiftoff = mission.Clock.HasLiftoff;
@@ -207,9 +218,9 @@ public static class TelemetrySampler
 
         return new LaunchOrigin(body, positionCcf.X, positionCcf.Y, positionCcf.Z);
     }
-    private static double DownrangeFrom(Vehicle vehicle, Int128 launchKey)
+    private static double DownrangeFrom(Vehicle vehicle, LaunchOrigin? launchOrigin)
     {
-        if (!_missions.TryGetOrigin(launchKey, out LaunchOrigin origin))
+        if (launchOrigin is not { } origin)
         {
             return double.NaN;
         }

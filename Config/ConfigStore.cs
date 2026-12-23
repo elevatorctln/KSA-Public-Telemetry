@@ -50,10 +50,10 @@ public static class ConfigStore
     public static OverlayConfig Load()
     {
         OverlayConfig config = new();
+        string path = FilePath;
 
         try
         {
-            string path = FilePath;
 
             if (!File.Exists(path))
             {
@@ -70,15 +70,27 @@ public static class ConfigStore
                 CommentHandling = JsonCommentHandling.Skip,
             }) as JsonObject;
 
-            if (LoadSettings(root?["settings"]) is { } loaded)
+            List<string> dropped = [];
+
+            if (root?["settings"] is JsonObject settings)
             {
-                config = loaded;
+                config = ReadSettings(settings, dropped);
+                Upgrade(config, LoadVersion(root["version"]));
                 Sanitise(config);
-                Upgrade(config, LoadVersion(root?["version"]));
+            }
+            else
+            {
+                dropped.Add("settings");
             }
 
-            OverlayPalette.ApplyOverrides(LoadSection<Dictionary<string, string>>(root?["colors"], "colors"));
-            Rendering.Tuning.ApplyOverrides(LoadSection<Dictionary<string, double>>(root?["tuning"], "tuning"));
+            OverlayPalette.ApplyOverrides(LoadSection<Dictionary<string, string>>(root?["colors"], "colors", dropped));
+            Rendering.Tuning.ApplyOverrides(LoadSection<Dictionary<string, double>>(root?["tuning"], "tuning", dropped));
+
+            if (dropped.Count > 0)
+            {
+                BackUpDamaged(path);
+            }
+
             Console.WriteLine(LogPrefix + $"loaded config from {path}.");
         }
         catch (Exception ex)
@@ -87,6 +99,7 @@ public static class ConfigStore
             OverlayPalette.ResetAll();
             Rendering.Tuning.ResetAll();
             Console.WriteLine(LogPrefix + $"config load failed, using defaults: {ex.Message}");
+            BackUpDamaged(path);
         }
 
         Track(config);
@@ -95,7 +108,7 @@ public static class ConfigStore
 
     public static void Track(OverlayConfig config) => _tracked = config;
 
-    private static T? LoadSection<T>(JsonNode? node, string name) where T : class
+    private static T? LoadSection<T>(JsonNode? node, string name, List<string> dropped) where T : class
     {
         if (node is null)
         {
@@ -109,6 +122,7 @@ public static class ConfigStore
         catch (JsonException ex)
         {
             Console.WriteLine(LogPrefix + $"ignoring the '{name}' section of the config: {ex.Message}");
+            dropped.Add(name);
             return null;
         }
     }
@@ -125,35 +139,51 @@ public static class ConfigStore
         }
     }
 
-    private static readonly string[] _fragileSettings =
-        ["ToggleKey", "SettingsKey", "LeftSlots", "RightSlots", "Windows", "MissionEpochs",
-         "MutedNotifications", "SpeedReference", "CountdownKey", "MissionOrigins", "DisplayMode",
-         "ObsServerPort", "VideoStreamFps", "VideoStreamQuality", "VideoStreamMaxHeight"];
-
-    private static OverlayConfig? LoadSettings(JsonNode? node)
+    /// Reads the settings, leaving out only the ones that can't be read so a typo costs one
+    /// setting rather than all of them. The names left out are added to <paramref name="dropped"/>.
+    internal static OverlayConfig ReadSettings(JsonObject settings, List<string> dropped)
     {
-        if (node is not JsonObject settings)
+        try
         {
-            return null;
+            return settings.Deserialize<OverlayConfig>(_options) ?? new OverlayConfig();
+        }
+        catch (JsonException)
+        {
+            // Find out which below
         }
 
-        for (int attempt = 0; ; attempt++)
+        JsonObject readable = [];
+
+        foreach (KeyValuePair<string, JsonNode?> entry in settings)
         {
+            JsonObject single = new() { [entry.Key] = entry.Value?.DeepClone() };
+
             try
             {
-                return settings.Deserialize<OverlayConfig>(_options);
+                single.Deserialize<OverlayConfig>(_options);
+                readable[entry.Key] = entry.Value?.DeepClone();
             }
             catch (JsonException ex)
             {
-                if (attempt >= _fragileSettings.Length)
-                {
-                    throw;
-                }
-
-                string dropped = _fragileSettings[attempt];
-                Console.WriteLine(LogPrefix + $"could not read '{dropped}' from the config, using its default: {ex.Message}");
-                settings.Remove(dropped);
+                dropped.Add(entry.Key);
+                Console.WriteLine(LogPrefix + $"could not read '{entry.Key}' from the config, using its default: {ex.Message}");
             }
+        }
+
+        return readable.Deserialize<OverlayConfig>(_options) ?? new OverlayConfig();
+    }
+
+    /// The next save replaces the file, so keep a copy of anything that could not be read in full.
+    private static void BackUpDamaged(string path)
+    {
+        try
+        {
+            File.Copy(path, path + ".bak", overwrite: true);
+            Console.WriteLine(LogPrefix + $"the original config was kept as {path}.bak.");
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine(LogPrefix + $"could not back up the config: {ex.Message}");
         }
     }
 

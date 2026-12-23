@@ -32,14 +32,57 @@ public enum RecordingState
 public sealed class TelemetryLogEntry
 {
     public readonly double VideoTime;
+    /// <summary>All but the engines, which are in <see cref="Engines"/>.</summary>
     public readonly TelemetrySnapshot Snapshot;
+    /// <summary>Shared with the entry before while the diagram looks the same: they are most of the data.</summary>
+    public readonly EngineSample[] Engines;
     public readonly MissionEvent[] PlannedBurns;
 
-    public TelemetryLogEntry(double videoTime, TelemetrySnapshot snapshot, MissionEvent[] plannedBurns)
+    public TelemetryLogEntry(
+        double videoTime, TelemetrySnapshot live, EngineSample[]? previousEngines, MissionEvent[] plannedBurns)
     {
         VideoTime = videoTime;
-        Snapshot = snapshot;
+        Snapshot = new TelemetrySnapshot();
+        live.CopyFieldsTo(Snapshot);
+        Snapshot.Events = null; // the live log keeps changing; events are tracked separately
+        Engines = previousEngines is not null && LookTheSame(live.Engines, previousEngines)
+            ? previousEngines
+            : live.Engines.ToArray();
         PlannedBurns = plannedBurns;
+    }
+
+    public void CopyTo(TelemetrySnapshot target)
+    {
+        Snapshot.CopyFieldsTo(target);
+        target.Engines.Clear();
+        target.Engines.AddRange(Engines);
+    }
+
+    /// <summary>Compares what the engine diagram draws; pressures and flow rates change every frame.</summary>
+    private static bool LookTheSame(List<EngineSample> live, EngineSample[] previous)
+    {
+        const float tolerance = 1e-4f;
+
+        if (live.Count != previous.Length)
+        {
+            return false;
+        }
+
+        for (int i = 0; i < previous.Length; i++)
+        {
+            EngineSample a = live[i];
+            EngineSample b = previous[i];
+
+            if (a.Status != b.Status
+                || MathF.Abs(a.DiagramX - b.DiagramX) > tolerance
+                || MathF.Abs(a.DiagramY - b.DiagramY) > tolerance
+                || MathF.Abs(a.SizeFactor - b.SizeFactor) > tolerance)
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 }
 
@@ -53,6 +96,7 @@ public sealed class TelemetryLogEntry
 public sealed class FlightRecorder : IDisposable
 {
     private const string LogPrefix = "[FlightRecorder] ";
+    private const double MissionEndGraceSeconds = 4.0; // after touchdown or losing the vehicle
     private const int CleanStopTimeoutMs = 30_000;
     private const int CompositorStopTimeoutMs = 600_000;
 
@@ -118,7 +162,12 @@ public sealed class FlightRecorder : IDisposable
     private string _activeCodec = "libx264";
 
     private bool _autoArmed;
-    private double _landingGraceRemaining;
+    private bool _startPending;
+    private double _missionEndSeconds;
+
+    // The overlay pass was abandoned, and frames already on the GPU may still use its resources
+    private bool _compositorRetired;
+    private ulong _compositorFreeAtFrame;
     private double _toastRemaining;
     private string _toastText = "";
     private bool _toastIsError;
@@ -177,12 +226,35 @@ public sealed class FlightRecorder : IDisposable
     {
         if (_state != RecordingState.Idle) return false;
 
+        _startPending = false;
+
+        if (!GameCaptureHook.Installed)
+        {
+            if (config.EnableFlightRecorder)
+            {
+                SetToast("Can't record with this version of the game", isError: true);
+                Console.WriteLine(LogPrefix + $"not recording, the capture hook is missing: {GameCaptureHook.ErrorMessage}");
+            }
+
+            return false;
+        }
+
         string? ffmpeg = FfmpegEncoder.FindFfmpeg(config.FfmpegPath, modDirectory);
         if (ffmpeg == null)
         {
             SetToast("FFmpeg not found! Install FFmpeg or drop into mod directory.", isError: true);
             _statusMessage = "Error: FFmpeg not found";
             Console.WriteLine(LogPrefix + _statusMessage);
+            return false;
+        }
+
+        // Finding the encoder takes seconds and must not hold up the game. Update() starts the
+        // recording as soon as it is known.
+        if (!FfmpegEncoder.TryGetCachedCodec(ffmpeg, out _activeCodec))
+        {
+            FfmpegEncoder.WarmUpCodecDetection(ffmpeg);
+            _startPending = true;
+            SetToast("Preparing the video encoder, recording starts in a moment...", isError: false);
             return false;
         }
 
@@ -201,7 +273,6 @@ public sealed class FlightRecorder : IDisposable
         _targetFps = Math.Clamp(config.RecordFps, 15, 60);
 
         _activeFfmpegPath = ffmpeg;
-        _activeCodec = FfmpegEncoder.DetectBestCodec(ffmpeg);
 
         // Independent overlay state for the recorder, preserving all visual configuration.
         // Scale is in pixels, so it follows the recording's height to keep the HUD's proportions.
@@ -221,8 +292,9 @@ public sealed class FlightRecorder : IDisposable
         _liveEventsGeneration = snapshot.Events?.Generation ?? 0;
         _liveEventsCopied = 0;
         CopyLiveEvents(snapshot.Events);
-        _landingGraceRemaining = 0;
+        _missionEndSeconds = 0;
         _hasOrigin = false;
+        GameCaptureHook.DiscardPendingCaptures();
         _cleanWriteFailed = false;
 
         if (!_cleanEncoder.Start(ffmpeg, _cleanVideoPath, _targetWidth, _targetHeight, _targetFps, _activeCodec))
@@ -248,7 +320,9 @@ public sealed class FlightRecorder : IDisposable
 
         _state = RecordingState.Recording;
         bool includeOverlay = _recorderConfig.RecordOverlay;
-        SetToast(includeOverlay
+        SetToast(GameSettings.UiPixelCulling()
+            ? "Recording, but the HUD will leave black boxes: turn off UI pixel culling in graphics settings"
+            : includeOverlay
             ? $"Recording flight ({FfmpegEncoder.CodecDisplayName(_activeCodec)})"
             : $"Recording clean flight ({FfmpegEncoder.CodecDisplayName(_activeCodec)})", isError: false);
         _statusMessage = includeOverlay ? "Recording flight (with overlay)..." : "Recording clean flight...";
@@ -298,9 +372,8 @@ public sealed class FlightRecorder : IDisposable
         double videoTime = Stopwatch.GetElapsedTime(_originTicks, now).TotalSeconds;
         if (GameCaptureHook.CurrentSnapshot is { } live)
         {
-            TelemetrySnapshot copy = live.Clone();
-            copy.Events = null; // the live log keeps changing; events are tracked separately
-            _telemetryLog.Add(new TelemetryLogEntry(videoTime, copy, CapturePlannedBurns(live.Events)));
+            EngineSample[]? previousEngines = _telemetryLog.Count > 0 ? _telemetryLog[^1].Engines : null;
+            _telemetryLog.Add(new TelemetryLogEntry(videoTime, live, previousEngines, CapturePlannedBurns(live.Events)));
         }
 
         return videoTime;
@@ -594,7 +667,7 @@ public sealed class FlightRecorder : IDisposable
             for (int i = 0; i < _telemetryLog.Count; i++)
             {
                 TelemetryLogEntry entry = _telemetryLog[i];
-                entry.Snapshot.CopyTo(s);
+                entry.CopyTo(s);
                 ApplyMissionTime(s, entry.VideoTime, i);
                 bool liftoffThisFrame = !liftoffPassed && s.HasLiftoff;
                 liftoffPassed |= s.HasLiftoff;
@@ -725,8 +798,35 @@ public sealed class FlightRecorder : IDisposable
     /// </summary>
     public void StepFinalize(CommandBuffer commandBuffer, Renderer renderer)
     {
-        if (_state != RecordingState.Finalizing) return;
+        // Resources of an abandoned pass are freed first; until then this one waits its turn
+        if (_state != RecordingState.Finalizing || _compositorRetired) return;
 
+        try
+        {
+            RenderReplayFrames(commandBuffer, renderer);
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine(LogPrefix + $"error rendering the replay: {ex}");
+            if (_state == RecordingState.Finalizing)
+            {
+                AbortFinalize(renderer, ex.Message);
+            }
+        }
+    }
+
+    /// <summary>Frees the resources of an abandoned overlay pass once the GPU can't be using them.</summary>
+    public void ReleaseRetiredResources(Renderer renderer)
+    {
+        if (_compositorRetired && renderer.FrameCount >= _compositorFreeAtFrame)
+        {
+            _compositor.DisposeFinalizerResources(renderer);
+            _compositorRetired = false;
+        }
+    }
+
+    private void RenderReplayFrames(CommandBuffer commandBuffer, Renderer renderer)
+    {
         if (_finalizeQueue?.Error is { } writerError)
         {
             AbortFinalize(renderer, writerError);
@@ -807,6 +907,8 @@ public sealed class FlightRecorder : IDisposable
 
     private void WriteOverlayFrame(byte[] buffer, double _)
     {
+        FfmpegEncoder.Unpremultiply(buffer);
+
         if (!_compositorEncoder.WriteFrame(buffer))
         {
             throw new IOException("FFmpeg compositor stdin closed unexpectedly");
@@ -829,7 +931,7 @@ public sealed class FlightRecorder : IDisposable
 
         TelemetryLogEntry entry = _telemetryLog[_logSearchIndex];
         TelemetrySnapshot s = _frameSnapshot;
-        entry.Snapshot.CopyTo(s);
+        entry.CopyTo(s);
         ApplyMissionTime(s, lookupTime, _logSearchIndex);
         double missionSeconds = s.MissionElapsedSeconds;
 
@@ -904,10 +1006,11 @@ public sealed class FlightRecorder : IDisposable
         }
     }
 
-    private void AbortFinalize(Renderer? renderer, string reason)
+    private void AbortFinalize(Renderer renderer, string reason)
     {
         Console.WriteLine(LogPrefix + $"finalization aborted: {reason}");
-        _compositor.DisposeFinalizerResources(renderer);
+        _compositorFreeAtFrame = renderer.FrameCount + (ulong)renderer.MaxFramesInFlight + 1;
+        _compositorRetired = true;
         _state = RecordingState.Saving;
         _statusMessage = "Finalization aborted, saving clean video...";
         _backgroundTask = Task.Run(() =>
@@ -953,29 +1056,37 @@ public sealed class FlightRecorder : IDisposable
             StopRecording();
         }
 
-        // 1. Hotkey check
-        try
+        if (config.EnableFlightRecorder && _state == RecordingState.Idle)
         {
-            if (!ImGui.GetCurrentContext().IsNull() && !ImGui.GetIO().WantTextInput && ImGui.IsKeyPressed(config.RecordKey, repeat: false))
-            {
-                if (IsRecording)
-                {
-                    _autoArmed = false;
-                    StopRecording();
-                }
-                else if (_state == RecordingState.Idle)
-                {
-                    StartRecording(config, snapshot, modDirectory);
-                }
-                else
-                {
-                    SetToast("Still saving the previous recording...", isError: false);
-                }
-            }
+            PrepareEncoder(config, snapshot, modDirectory);
         }
-        catch
+        else
         {
-            // Outside of active ImGui frame or context
+            _startPending = false;
+        }
+
+        // 1. Hotkey check
+        if (!ImGui.GetCurrentContext().IsNull() && !ImGui.GetIO().WantTextInput && !SettingsUi.IsCapturingKey
+            && ImGui.IsKeyPressed(config.RecordKey, repeat: false))
+        {
+            if (IsRecording)
+            {
+                _autoArmed = false;
+                StopRecording();
+            }
+            else if (_startPending)
+            {
+                _startPending = false;
+                SetToast("Recording cancelled", isError: false);
+            }
+            else if (_state == RecordingState.Idle)
+            {
+                StartRecording(config, snapshot, modDirectory);
+            }
+            else
+            {
+                SetToast("Still saving the previous recording...", isError: false);
+            }
         }
 
         // 2. Auto-record on engine ignition. It arms only while the vehicle sits on the pad with its
@@ -1003,23 +1114,38 @@ public sealed class FlightRecorder : IDisposable
 
             if (config.AutoStopOnMissionEnd)
             {
-                if (!snapshot.HasVehicle)
+                bool landed = snapshot.HasLiftoff && snapshot.HasSurfaceContact && snapshot.SurfaceSpeed < 2.0;
+
+                // A lost vehicle keeps its last telemetry on screen, so it still counts as present
+                _missionEndSeconds = landed || TelemetrySampler.VehicleLost ? _missionEndSeconds + dt : 0;
+
+                if (!snapshot.HasVehicle || _missionEndSeconds >= MissionEndGraceSeconds)
                 {
                     StopRecording();
                 }
-                else if (snapshot.HasLiftoff && snapshot.HasSurfaceContact && snapshot.SurfaceSpeed < 2.0)
-                {
-                    _landingGraceRemaining += dt;
-                    if (_landingGraceRemaining >= 4.0) // 4 seconds after touchdown
-                    {
-                        StopRecording();
-                    }
-                }
-                else
-                {
-                    _landingGraceRemaining = 0;
-                }
             }
+        }
+    }
+
+    /// <summary>
+    /// Has the encoder found before it is needed, whenever the recorder is switched on or FFmpeg
+    /// changes, and starts a recording that was waiting for it.
+    /// </summary>
+    private void PrepareEncoder(OverlayConfig config, TelemetrySnapshot snapshot, string? modDirectory)
+    {
+        if (FfmpegEncoder.FindFfmpegCached(config.FfmpegPath, modDirectory) is not { } ffmpeg)
+        {
+            _startPending = false;
+            return;
+        }
+
+        if (!FfmpegEncoder.TryGetCachedCodec(ffmpeg, out _))
+        {
+            FfmpegEncoder.WarmUpCodecDetection(ffmpeg);
+        }
+        else if (_startPending)
+        {
+            StartRecording(config, snapshot, modDirectory);
         }
     }
 
@@ -1086,7 +1212,7 @@ public sealed class FlightRecorder : IDisposable
             float alpha = Math.Clamp((float)_toastRemaining, 0f, 1f);
             if (_toastRemaining > 4.0) alpha = Math.Clamp((float)(4.5 - _toastRemaining) * 2f, 0f, 1f);
 
-            float bannerWidth = 480f;
+            float bannerWidth = MathF.Max(480f, ImGui.CalcTextSize(_toastText).X + 32f);
             float bannerHeight = 40f;
             float centerX = viewport.WorkPos.X + viewport.WorkSize.X * 0.5f;
             float topY = viewport.WorkPos.Y + 30f;

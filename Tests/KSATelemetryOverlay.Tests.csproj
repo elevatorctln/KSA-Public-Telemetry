@@ -1,0 +1,25 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+	<!-- Covers the parts that work without the game running. Needs the same Import folder as the mod:
+	     dotnet test Tests -p:ImportDir=/path/to/Import/ -->
+	<PropertyGroup>
+		<TargetFramework>net10.0</TargetFramework>
+		<ImplicitUsings>enable</ImplicitUsings>
+		<Nullable>enable</Nullable>
+		<AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+		<IsPackable>false</IsPackable>
+		<ImportDir Condition="'$(ImportDir)' == ''">$(MSBuildThisFileDirectory)..\..\Import\</ImportDir>
+	</PropertyGroup>
+
+	<ItemGroup>
+		<PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.14.1" />
+		<PackageReference Include="xunit" Version="2.9.3" />
+		<PackageReference Include="xunit.runner.visualstudio" Version="3.1.4" />
+	</ItemGroup>
+
+	<ItemGroup>
+		<ProjectReference Include="..\KSATelemetryOverlay.csproj" />
+		<Reference Include="$(ImportDir)KSA.dll;$(ImportDir)Brutal.*.dll" />
+	</ItemGroup>
+
+</Project>

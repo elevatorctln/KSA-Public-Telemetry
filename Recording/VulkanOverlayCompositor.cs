@@ -574,6 +574,11 @@ public sealed unsafe class VulkanOverlayCompositor : IDisposable
         try
         {
             Renderer renderer = Program.GetRenderer();
+            if (_resourcesAllocated)
+            {
+                renderer.Device.WaitIdle();
+            }
+
             DisposeFinalizerResources(renderer);
         }
         catch

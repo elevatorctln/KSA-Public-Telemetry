@@ -28,7 +28,9 @@ public class TelemetryOverlayMod
     private OverlayRenderer? _renderer;
 
     private bool _disabled;
-    private int _consecutiveFailures;
+    private readonly FailureGuard _sampling = new(FailureTolerance);
+    private readonly FailureGuard _drawing = new(FailureTolerance);
+    private readonly FailureGuard _startup = new(FailureTolerance);
     private string? _modDirectory;
     private string _lastWindowVehicle = string.Empty;
 
@@ -86,7 +88,7 @@ public class TelemetryOverlayMod
         }
         catch (Exception ex)
         {
-            Fail("starting up", ex);
+            Fail(_startup, "starting up", ex);
         }
     }
 
@@ -116,11 +118,15 @@ public class TelemetryOverlayMod
             FlightRecorder.Instance.Update(dtPlayer, _snapshot, _config, _modDirectory);
             TelemetryOverlayApi.NotifyTelemetrySampled(_snapshot, _config, dtPlayer);
             HiddenUiPatch.RecordDelta(dtPlayer);
-            Succeeded();
+
+            // Not in the draw path: that is skipped while the game UI and the overlay are both hidden
+            HandleHotkeys(_config);
+            SaveChanges(_config, dtPlayer);
+            _sampling.Succeeded();
         }
         catch (Exception ex)
         {
-            Fail("sampling", ex);
+            Fail(_sampling, "sampling", ex);
         }
     }
 
@@ -134,7 +140,6 @@ public class TelemetryOverlayMod
         }
 
         DrawEverything(dt, gameUiHidden: false);
-        FlightRecorder.Instance.DrawToastNotification();
     }
 
     private void DrawFromHook(double dt, bool gameUiHidden)
@@ -145,7 +150,6 @@ public class TelemetryOverlayMod
         }
 
         DrawEverything(dt, gameUiHidden);
-        FlightRecorder.Instance.DrawToastNotification();
     }
 
     private void DrawEverything(double dt, bool gameUiHidden)
@@ -168,8 +172,6 @@ public class TelemetryOverlayMod
                 _windows.ResetPanels();
             }
 
-            HandleHotkeys(_config);
-
             _renderer.Draw(_snapshot, dt);
 
             if (!gameUiHidden)
@@ -183,19 +185,12 @@ public class TelemetryOverlayMod
                 ConfigStore.MarkDirty();
             }
 
-            if (TelemetrySampler.Missions.EpochsChanged)
-            {
-                _config.MissionEpochs = TelemetrySampler.Missions.CaptureEpochs();
-                _config.MissionOrigins = TelemetrySampler.Missions.CaptureOrigins();
-                ConfigStore.MarkDirty();
-            }
-
-            ConfigStore.Flush(dt);
-            Succeeded();
+            FlightRecorder.Instance.DrawToastNotification();
+            _drawing.Succeeded();
         }
         catch (Exception ex)
         {
-            Fail("drawing", ex);
+            Fail(_drawing, "drawing", ex);
         }
     }
 
@@ -239,9 +234,21 @@ public class TelemetryOverlayMod
         Console.WriteLine(LogPrefix + "unloaded");
     }
 
+    private static void SaveChanges(OverlayConfig config, double dt)
+    {
+        if (TelemetrySampler.Missions.EpochsChanged)
+        {
+            config.MissionEpochs = TelemetrySampler.Missions.CaptureEpochs();
+            config.MissionOrigins = TelemetrySampler.Missions.CaptureOrigins();
+            ConfigStore.MarkDirty();
+        }
+
+        ConfigStore.Flush(dt);
+    }
+
     private static void HandleHotkeys(OverlayConfig config)
     {
-        if (ImGui.GetIO().WantTextInput || SettingsUi.IsCapturingKey)
+        if (ImGui.GetCurrentContext().IsNull() || ImGui.GetIO().WantTextInput || SettingsUi.IsCapturingKey)
         {
             return;
         }
@@ -271,28 +278,27 @@ public class TelemetryOverlayMod
     }
 
     private const int FailureTolerance = 10;
-    private void Succeeded()
-    {
-        _consecutiveFailures = 0;
-    }
 
-    private void Fail(string stage, Exception ex)
+    private void Fail(FailureGuard guard, string stage, Exception ex)
     {
-        _consecutiveFailures++;
+        guard.Failed();
 
-        if (_consecutiveFailures == 1)
+        if (guard.IsFirst)
         {
             Console.WriteLine(LogPrefix + $"error while {stage}: {ex}");
         }
 
-        if (_consecutiveFailures < FailureTolerance)
+        if (!guard.Exhausted)
         {
             return;
         }
 
         _disabled = true;
         Console.WriteLine(
-            LogPrefix + $"disabled after {FailureTolerance} consecutive errors while {stage}.");
+            LogPrefix + $"disabled after {guard.Consecutive} consecutive error(s) while {stage}.");
+
+        // Nothing updates the recorder from here on, so keep what it has
+        FlightRecorder.Instance.StopRecording();
 
         try
         {
